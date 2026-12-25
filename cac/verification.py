@@ -13,27 +13,50 @@ import matplotlib.pyplot as plt
 from scipy.optimize import fsolve
 from matplotlib.lines import Line2D
 from scipy.interpolate import interp1d
-from sklearn.metrics import mean_squared_error
+from sklearn.metrics import root_mean_squared_error
 from cac.constants import DATA_DIR, COLORS
 from cac.combustor import multizone_combustor, get_prop_by_thrust_level, get_interpolated_property
 from cac.combustor import curve_fit_thrust_data, reformat_hdf5
 from cac.reactors import PlumeSolution, PlumeReactor
 from cac.rates import ZenithAngleRate, ZenithAngleData
 
-def rms_deviation_values(name, xF, yF, xV, yV):
+def nrmse_percent(xF, yF, xV, yV, xmin=None, xmax=None):
+    """Normalized RMS deviation [%] of a prediction (xF, yF) from reference
+    data (xV, yV), interpolating the reference onto the prediction abscissae."""
+    xF, yF, xV, yV = map(numpy.asarray, (xF, yF, xV, yV))
+    # reference abscissae may arrive in any order (e.g. the EDB csv is thrust-
+    # descending); sort ascending before windowing/dedup or the dedup guard
+    # collapses the reference to a single point
+    order = numpy.argsort(xV)
+    xV, yV = xV[order], yV[order]
+    # optional evaluation window, e.g. to exclude regions dominated by upstream bias
+    vkeep = numpy.full(len(xV), True)
+    if xmin is not None:
+        vkeep = numpy.logical_and(vkeep, xV >= xmin)
+    if xmax is not None:
+        vkeep = numpy.logical_and(vkeep, xV <= xmax)
+    xV, yV = xV[vkeep], yV[vkeep]
+    # drop repeated reference abscissae (digitizer artifacts), keeping the last
+    if len(xV) > 1:
+        dkeep = numpy.concatenate((numpy.diff(xV) > 0, [True]))
+        xV, yV = xV[dkeep], yV[dkeep]
+    yfunc = interp1d(xV, yV)
+    # inclusive comparison range; exclusive bounds previously reduced the
+    # four-point EI comparison to a single interior point
+    keep = numpy.logical_and(xF>=numpy.amin(xV), xF<=numpy.amax(xV))
+    xF = xF[keep]
+    yF = yF[keep]
+    yvals = yfunc(xF)
+    return float(root_mean_squared_error(yF, yvals) / numpy.mean(yV) * 100)
+
+def rms_deviation_values(name, xF, yF, xV, yV, xmin=None, xmax=None):
     rms_file = os.path.join(DATA_DIR, "verification", "rmse.yaml")
     if os.path.isfile(rms_file):
         with open(rms_file, "r") as f:
             yaml_data = yaml.load(f, Loader=yaml.SafeLoader)
     else:
         yaml_data = {}
-    yfunc = interp1d(xV, yV)
-    keep = numpy.logical_and(xF>numpy.amin(xV), xF<numpy.amax(xV))
-    points = list(filter(lambda x: keep[x], range(len(keep))))
-    xF = xF[points[0]:points[-1]]
-    yF = yF[points[0]:points[-1]]
-    yvals = yfunc(xF)
-    yaml_data[name] = float(mean_squared_error(yF, yvals, squared=False) / numpy.mean(yV) * 100)
+    yaml_data[name] = nrmse_percent(xF, yF, xV, yV, xmin=xmin, xmax=xmax)
     with open(rms_file, "w") as f:
         yaml.dump(yaml_data, f)
     return yaml_data[name]
@@ -62,12 +85,12 @@ def mixing_box_model_verification():
     times = []
     # create data to plot
     while net.time < 10e4:
-        pstates.append(pr.thermo.state)
+        pstates.append(pr.phase.state)
         times.append(net.time)
         for i in range(10):
             net.step()
     # final state
-    pstates.append(pr.thermo.state)
+    pstates.append(pr.phase.state)
     times.append(net.time)
     # plot verification plots
     T0 = 1000
@@ -155,7 +178,21 @@ def combustor_design_params():
     return fuel, equiv_ratio, X_fuel, X_air
 
 def parallel_run_combustor(x):
-    fuel, equiv_ratio, X_fuel, X_air = combustor_design_params()
+    # x is either a thrust level or (thrust level, fuel-mechanism path). The
+    # calibrated constants do not transfer between fuel mechanisms, so the
+    # validation must be able to run the same mechanism the campaign uses;
+    # pool workers are spawned, so the choice travels in the argument rather
+    # than a module global.
+    fmodel = None
+    if isinstance(x, (tuple, list)):
+        x, fmodel = x
+    if fmodel:
+        import sys as _sys
+        _sys.path.insert(0, os.path.join(os.path.dirname(DATA_DIR), "..", "study", "calibration"))
+        from calibrate_sz import production_design_params
+        fuel, equiv_ratio, X_fuel, X_air = production_design_params(fmodel)
+    else:
+        fuel, equiv_ratio, X_fuel, X_air = combustor_design_params()
     out_dir = os.path.join(DATA_DIR, "verification")
     try:
         print(f"Running thrust-level: {x:.3f}")
@@ -164,9 +201,9 @@ def parallel_run_combustor(x):
         print(f"Failed for Thrust-level: {x:.3f}")
         print(e)
         return None
-    return (combustor.thermo.state, thermo_states, x)
+    return (combustor.phase.state, thermo_states, x)
 
-def generate_mixing_zone_plot(thrust_level, source_file=None, variable="T", label="Temperature [K]"):
+def generate_mixing_zone_plot(thrust_level, source_file=None, variable="T", label="Temperature [K]", metric_xmin=None):
     ver_dir = os.path.join(DATA_DIR, "verification")
     # create figure and plot
     fig, ax = plt.subplots()
@@ -194,6 +231,14 @@ def generate_mixing_zone_plot(thrust_level, source_file=None, variable="T", labe
         z_slow_data /= numpy.amax(z_slow_data)
         z_slow_data *= 100
         T_slow_data = numpy.array(shf[variable])
+    # record model-vs-source deviation metrics (windowed when requested)
+    if source_file is not None:
+        tag = f"sz-{variable}-{thrust_level*100:.0f}"
+        rms_deviation_values(f"{tag}-fast", z_fast_data, T_fast_data, zfv, Tfv, xmin=metric_xmin)
+        rms_deviation_values(f"{tag}-slow", z_slow_data, T_slow_data, zsv, Tsv, xmin=metric_xmin)
+        if metric_xmin is not None:
+            rms_deviation_values(f"{tag}-fast-full", z_fast_data, T_fast_data, zfv, Tfv)
+            rms_deviation_values(f"{tag}-slow-full", z_slow_data, T_slow_data, zsv, Tsv)
     # add model data
     ax.plot(z_fast_data, T_fast_data, color=COLORS[0])
     ax.plot(z_slow_data, T_slow_data, color=COLORS[1])
@@ -308,22 +353,39 @@ def generate_mean_equiv_ratio_plot():
 
 @click.command()
 @click.option('--regenerate', is_flag=True, help='Regenerate verification data')
-def combustor_verification(regenerate):
+@click.option('--fmodel', default=None, help='Fuel mechanism to validate; default is the polimi verification fuel. Pass the production mechanism so the EDB validation applies to campaign results.')
+def combustor_verification(regenerate, fmodel):
     ver_dir = os.path.join(DATA_DIR, "verification")
     # set model function
     cbs = os.path.join(ver_dir, f"combustor-verification.hdf5")
     yfile = os.path.join(ver_dir, "combustor-verification.yaml")
     if not os.path.isdir(ver_dir):
         os.mkdir(ver_dir)
-    fuel, equiv_ratio, X_fuel, X_air = combustor_design_params()
+    if fmodel:
+        import sys as _sys
+        _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "study", "calibration"))
+        from calibrate_sz import production_design_params
+        fuel, equiv_ratio, X_fuel, X_air = production_design_params(fmodel)
+    else:
+        fuel, equiv_ratio, X_fuel, X_air = combustor_design_params()
     thrust_levels = numpy.linspace(0.07, 1.0, 25)
     icao_data = pd.read_csv(os.path.join(DATA_DIR, "verification", 'icao-verify-7B.csv'), delimiter=",", engine="python")
     max_thrust = get_prop_by_thrust_level(1.0, 'NetThrust[kN]')
     thrust_levels = numpy.array([get_interpolated_property(v, 'Wf[kg/s]', 'NetThrust[kN]') for v in icao_data["mdotf"].values]) / max_thrust
+    # levels used only by the mixing-zone plots below; runs at these levels write
+    # the fast/slow mixing-state files compared against sz-T-100.csv and sz-T-7.csv
+    mixing_levels = [1.0, 0.07]
     if not os.path.isfile(cbs) or regenerate:
-        # run in parallel
-        with mp.Pool(min(os.cpu_count(), len(thrust_levels))) as pool:
-            res = pool.map(parallel_run_combustor, thrust_levels)
+        # run in parallel, mixing-plot levels included
+        all_levels = numpy.append(thrust_levels, mixing_levels)
+        # >4 concurrent combustor workers has kernel-panicked the 24 GB laptop;
+        # CAC_VERIFY_WORKERS raises the cap on larger machines
+        with mp.Pool(min(int(os.environ.get("CAC_VERIFY_WORKERS", "4")), len(all_levels))) as pool:
+            res = pool.map(parallel_run_combustor,
+                           [(tl, fmodel) for tl in all_levels])
+        # keep only the EDB-derived levels; the mixing-plot runs are needed just
+        # for their mixing-state output files
+        res = res[:len(thrust_levels)]
         # solution array
         combustor_states = ct.SolutionArray(fuel, extra=["TL", "phi", "mdot_exhaust", "mdot_fuel"])
         verification_data = {}
@@ -338,6 +400,14 @@ def combustor_verification(regenerate):
             yaml.dump(verification_data, f)
         # write out state and reformats
         combustor_states.save(cbs, overwrite=True, name="thermo")
+    else:
+        # produce any missing mixing-state files without redoing the full sweep
+        rerun = [tl for tl in mixing_levels if not all(
+            os.path.isfile(os.path.join(ver_dir, f"{p}-mixing-states-verification-{tl:.2f}.hdf5"))
+            for p in ("fast", "slow"))]
+        if rerun:
+            with mp.Pool(min(4, len(rerun))) as pool:
+                pool.map(parallel_run_combustor, [(tl, fmodel) for tl in rerun])
     # functions to generate plots
     generate_mean_equiv_ratio_plot()
     # Total emissions indices
@@ -345,7 +415,7 @@ def combustor_verification(regenerate):
     generate_ei_chart("CO", fuel, cbs)
     # mixing plots
     generate_mixing_zone_plot(1.0, "sz-T-100.csv")
-    generate_mixing_zone_plot(0.07, "sz-T-7.csv")
+    generate_mixing_zone_plot(0.07, "sz-T-7.csv", metric_xmin=15.0)
     generate_mixing_zone_plot(1.0, variable="phi", label="Equivalence Ratio")
     generate_mixing_zone_plot(0.07, variable="phi", label="Equivalence Ratio")
     # primary zone EI
@@ -407,7 +477,7 @@ def mcm_verification():
     r.energy_enabled = False
     # setup reactor network
     net = ct.ReactorNet([r])
-    net.max_steps = 1e8
+    net.max_steps = int(1e8)
     # The atmospheric integration struggles with the preconditioner.
     # Perhaps best to exclude preconditioning from the application for now
     # net.preconditioner = ct.AdaptivePreconditioner()
@@ -422,8 +492,8 @@ def mcm_verification():
     seconds = ndays * 24 * 3600 # convert days to seconds
     # setup solution array
     arr = ct.SolutionArray(gas, extra=["t", "mass", "volume"])
-    arr.append(r.thermo.state, t=0.0, mass=r.mass, volume=r.volume)
-    rates = numpy.hstack([[0], r.kinetics.forward_rate_constants])
+    arr.append(r.phase.state, t=0.0, mass=r.mass, volume=r.volume)
+    rates = numpy.hstack([[0], r.phase.forward_rate_constants])
     # loop through all time steps
     times = numpy.linspace(0, seconds, 5000)
     failed = False
@@ -441,13 +511,13 @@ def mcm_verification():
                 failures = 0
                 net.max_time_step = 10
                 # append the state so last state is always available
-                arr.append(r.thermo.state, t=net.time, mass=r.mass, volume=r.volume)
-                trts = numpy.hstack([[net.time], r.kinetics.forward_rate_constants])
+                arr.append(r.phase.state, t=net.time, mass=r.mass, volume=r.volume)
+                trts = numpy.hstack([[net.time], r.phase.forward_rate_constants])
                 rates = numpy.vstack([rates, trts])
             except Exception as e:
                 print(f"Failure {failures}: reducing max time step")
                 # reset reactor and network
-                r.thermo.TDX = arr[-1].TDX
+                r.phase.TDX = arr[-1].TDX
                 r.syncState()
                 r.volume = arr[-1].volume
                 net.initial_time = former_time
@@ -470,7 +540,7 @@ def mcm_verification():
     rates_file = os.path.join(ver_dir, "rates.csv")
     with open(rates_file, "w") as f:
         cwriter = csv.writer(f, delimiter=",")
-        cwriter.writerow(["time"]+r.kinetics.reactions())
+        cwriter.writerow(["time"]+r.phase.reactions())
         for rt in rates:
             cwriter.writerow(rt)
     # verification data
@@ -532,8 +602,35 @@ def mcm_verification():
         model_data = model_data / numpy.amax(model_data)
         rms_deviation_values(f"mcm-{sp}", arr.t, model_data, mcm_time, mcmy)
 
+def check_solar_zenith_angle():
+    """Assert the SZA geometry at local solar noon against closed-form values.
+
+    At longitude 0 the code's time correction vanishes, so t = 12 h is local
+    solar noon and SZA = |latitude - declination| exactly; the last case also
+    anchors against the NOAA value (declination 23.44 deg on Jun 21) within
+    the Cooper-approximation tolerance.
+    """
+    ver_dir = os.path.join(DATA_DIR, "verification")
+    gas = PlumeSolution(os.path.join(ver_dir, "verification.yaml"))
+    noon = 12 * 3600
+    cases = [
+        # (latitude, start_day, expected noon SZA [deg], tolerance [deg])
+        (45.0, 172, 45.0 - 23.45 * numpy.sin(numpy.radians((360/365) * (172 - 81))), 0.01),
+        (45.0, 81, 45.0, 0.01),
+        (60.0, 355, 60.0 - 23.45 * numpy.sin(numpy.radians((360/365) * (355 - 81))), 0.01),
+        (45.0, 172, 45.0 - 23.44, 1.0),  # NOAA anchor, Jun 21
+    ]
+    for lat, day, expected, tol in cases:
+        r = PlumeReactor(gas, start_day=day, latitude=lat, longitude=0.0)
+        got = float(numpy.rad2deg(r.calculate_solar_zenith_angle(noon)))
+        assert abs(got - expected) < tol, \
+            f"SZA lat={lat} day={day}: got {got:.3f}, expected {expected:.3f} +/- {tol}"
+    print("solar zenith angle geometry checks passed")
+
+
 def test_solar_zenith_angle():
     # setup reactor
+    check_solar_zenith_angle()
     ver_dir = os.path.join(DATA_DIR, "verification")
     gas = PlumeSolution(os.path.join(ver_dir, "verification.yaml"))
     sd = 182
@@ -589,10 +686,10 @@ def test_solar_zenith_angle():
     # setup yaml
     photo_rates["day"] = sd
     photo_rates["altitude"] = float(r.altitude)
-    photo_rates["zenith-angle"] = float(numpy.rad2deg(r.thermo.zenith_angle))
+    photo_rates["zenith-angle"] = float(numpy.rad2deg(r.phase.zenith_angle))
     photo_rates["rates"] = {}
     # loop over photo reactions
-    for i, cr in enumerate(r.kinetics.reactions()):
+    for i, cr in enumerate(r.phase.reactions()):
         if isinstance(cr.rate, ZenithAngleRate):
             photo_rates["rates"][str(cr)] = {}
             photo_rates["rates"][str(cr)]["J"] = float(cr.rate.eval(zdata))
@@ -621,12 +718,12 @@ def mcm_arrhenius_rate():
     net = ct.ReactorNet([r])
     net.advance(12*3600)
     # Reaction 15: O + O3 => 2 O2
-    for i, rt in enumerate(r.kinetics.reactions()):
+    for i, rt in enumerate(r.phase.reactions()):
         if rt.__str__() == "O + O3 => 2 O2":
             reaction = rt
             rid = i
     Mvalue = r.pressure() / (r.T * ct.boltzmann) / (100**3)
-    cantera_rate = r.kinetics.forward_rate_constants[rid] * 100 ** 3 / ct.avogadro
+    cantera_rate = r.phase.forward_rate_constants[rid] * 100 ** 3 / ct.avogadro
     # calculated rate - 8.0D-12*EXP(-2060/TEMP) from fac file
     calc_rate = 8e-12 * numpy.exp(-2060 / T1)
     # cantera_rate = reaction.rate
@@ -650,11 +747,11 @@ def mcm_kunknown_rate():
     net = ct.ReactorNet([r])
     net.advance(12*3600)
     # both reactions of interest
-    reactions = list(filter(lambda x: x[1].__str__() == "O + O2 => O3", enumerate(r.kinetics.reactions())))
+    reactions = list(filter(lambda x: x[1].__str__() == "O + O2 => O3", enumerate(r.phase.reactions())))
     for er in reactions:
         print(er)
     conv = 100 ** 3 / ct.avogadro
-    kfs = [r.kinetics.forward_rate_constants[i] * conv for i, rt in reactions]
+    kfs = [r.phase.forward_rate_constants[i] * conv for i, rt in reactions]
     Mvalue = r.pressure() / (r.T * ct.boltzmann) / (100**3)
     N2 = 0.785 * Mvalue
     O2 = 0.205 * Mvalue

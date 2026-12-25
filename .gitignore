@@ -164,3 +164,9 @@ study/*
 !study/*.sh
 !study/archive
 !study/rmg/input_rmg.py
+!study/postprocess/
+study/postprocess/*
+!study/postprocess/*.py
+!study/calibration/
+study/calibration/*
+!study/calibration/*.py

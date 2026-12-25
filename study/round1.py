@@ -98,7 +98,7 @@ def make_species_contour(sp, index=-1, path="fullmcm", name="", mode="hdf5", sca
                     short_data = h5py.File(os.path.join(path, unformatted.format(eq, fs)), "r")
                     masses[j][i] = short_data[f'Y_{sp}'][index] * yaml_data["mdot_exhaust"] / short_data[f'mass'][index] * 1e9
             else:
-                masses[j][i] = numpy.NAN
+                masses[j][i] = numpy.nan
     # apply mask to masses
     mask = numpy.abs(masses) <= MASK_VALUE
     for i in range(len(equiv_ratios)):
@@ -139,7 +139,7 @@ def make_temperature_contour(index=-1, path="fullmcm", mode="hdf5", scale="short
                     yaml_data = yaml.load(f, Loader=yaml.SafeLoader)
                 temps[j][i] = float(yaml_data["T"][index])
             else:
-                temps[j][i] = numpy.NAN
+                temps[j][i] = numpy.nan
     # apply mask to temps
     mask = numpy.abs(temps) <= MASK_VALUE
     for i in range(len(equiv_ratios)):
@@ -245,7 +245,7 @@ def make_states_temperature_plot(species, fs, index=0, path="fullmcm", mode="hdf
                     temps[i] = short_data[f'T'][index]
                     masses[i] = short_data[f'Y_{sp}'][index] * short_data[f'mass'][index]
             else:
-                temps[i] = numpy.NAN
+                temps[i] = numpy.nan
         # apply mask to temps
         if limit is None:
             mask = numpy.abs(masses) <= MASK_VALUE
@@ -361,7 +361,7 @@ def plot_total_HC_output_contour(path="minimal", name="", mode="hdf5", scale="sh
                     for hc in HC_species:
                         masses[j][i] += short_data[f'Y_{hc}'][0] * yaml_data["mdot_exhaust"]
             else:
-                masses[j][i] = numpy.NAN
+                masses[j][i] = numpy.nan
     masses *= 1000
     # apply mask to masses
     mask = numpy.abs(masses) <= MASK_VALUE

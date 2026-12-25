@@ -13,13 +13,25 @@ class PlumeReactor(ct.ExtensibleIdealGasConstPressureMoleReactor):
 
     entrainment_scalar = 1.0
 
+    def __new__(cls, *args, **kwargs):
+        # cloning happens in the Cython __cinit__, which only sees the
+        # original constructor arguments; default it off here so the reactor
+        # keeps the caller's PlumeSolution (custom attributes zenith_angle, M)
+        if kwargs.get("clone"):
+            raise ValueError(
+                "PlumeReactor requires clone=False: the reactor phase must be "
+                "the caller's PlumeSolution so custom attributes (zenith_angle,"
+                " M) reach the extensible rates")
+        kwargs.setdefault("clone", False)
+        return super().__new__(cls, *args, **kwargs)
+
     def __init__(self, label, *args, **kwargs):
         # get some possible kwargs
         self.latitude = kwargs.pop("latitude", 0)
         self.longitude = kwargs.pop("longitude", 0)
         self.start_day = kwargs.pop("start_day", 0)
         self.start_time = kwargs.pop("start_time", 0) # hours
-        self.altitude = kwargs.pop("altitude", 0) # hours
+        self.altitude = kwargs.pop("altitude", 0) # meters
         self.no_change_species = kwargs.pop("no_change_species", [])
         super(PlumeReactor, self).__init__(label, *args, **kwargs)
         self.state_air = []
@@ -27,7 +39,7 @@ class PlumeReactor(ct.ExtensibleIdealGasConstPressureMoleReactor):
         self.cp = []
         self.air_ids = []
         self.er_start = 0 # starting index for omega since time only moves forward
-        self.thermo.zenith_angle = self.calculate_solar_zenith_angle(0)
+        self.phase.zenith_angle = self.calculate_solar_zenith_angle(0)
         self.zat = -1
         # open entrainment rate data
         self.entrainment = True
@@ -76,24 +88,25 @@ class PlumeReactor(ct.ExtensibleIdealGasConstPressureMoleReactor):
         days_ahead = time // 24
         time = time % 24 # get time remainder
         day_number = self.start_day + days_ahead # calculate day number
-        # Convert latitude and longitude to radians
+        # Convert latitude to radians (declination and hour angle are computed
+        # in degrees and converted inside the arccos below)
         latitude_rad = np.radians(self.latitude)
-        # Calculate the declination angle
+        # Calculate the declination angle (Cooper approximation)
         declination = 23.45 * np.sin(np.radians((360/365) * (day_number - 81)))
         # Calculate the time correction factor
         time_correction = 4 * (self.longitude - 15 * 1) + 60 * 1
         # Calculate the solar hour angle
         solar_hour_angle = 15 * (time - 12) + time_correction
-        # Calculate the solar zenith angle
-        solar_zenith_angle = np.arccos(np.sin(np.radians(latitude_rad)) * np.sin(np.radians(declination)) + np.cos(np.radians(latitude_rad)) * np.cos(np.radians(declination)) * np.cos(np.radians(solar_hour_angle)))
-        # adjust sza for altitude
-        altitude_angle = self.altitude / (6.371e6) # divide by earths radius
-        solar_zenith_angle = np.arccos(np.sin(latitude_rad) * np.sin(solar_zenith_angle) + np.cos(latitude_rad) * np.cos(solar_zenith_angle) * np.cos(altitude_angle))
+        # Calculate the geometric solar zenith angle. The J-rate lookup uses
+        # this directly: the horizon-dip correction at cruise altitude
+        # (~arccos(R/(R+h)) ~ 3 deg at 10 km) is far below the MCM photolysis
+        # parameterization uncertainty and is intentionally not applied.
+        solar_zenith_angle = np.arccos(np.sin(latitude_rad) * np.sin(np.radians(declination)) + np.cos(latitude_rad) * np.cos(np.radians(declination)) * np.cos(np.radians(solar_hour_angle)))
         solar_zenith_angle = np.clip(np.mod(solar_zenith_angle, 2*np.pi), 0, np.pi / 2)
         return solar_zenith_angle
 
     def pressure(self):
-        return self.T * ct.gas_constant * self.mass / self.thermo.mean_molecular_weight / self.volume
+        return self.T * ct.gas_constant * self.mass / self.phase.mean_molecular_weight / self.volume
 
     # def after_update_state(self, y):
         # check for values greater than atmospheric
@@ -107,15 +120,17 @@ class PlumeReactor(ct.ExtensibleIdealGasConstPressureMoleReactor):
         #     for rid in rids:
         #         self.air_ids.remove(rid)
 
-    def replace_eval(self, t, LHS, RHS):
-        # updating zenith angle after eval
+    def after_eval_walls(self, t):
+        # runs inside the base eval before reaction rates are evaluated, so
+        # the extensible rates see the current zenith angle and M (only one
+        # delegate is allowed per method, so eval itself uses after_eval)
         if t != self.zat:
             self.zat = t
-            self.thermo.zenith_angle = self.calculate_solar_zenith_angle(t)
+            self.phase.zenith_angle = self.calculate_solar_zenith_angle(t)
         # update M value
-        self.thermo.M = self.pressure() / (self.T * ct.boltzmann) / (100**3) # molec / cm^3
-        # evaluate original eval
-        self.default_eval(t, LHS, RHS)
+        self.phase.M = self.pressure() / (self.T * ct.boltzmann) / (100**3) # molec / cm^3
+
+    def after_eval(self, t, LHS, RHS):
         # reduce change to 0 in no-change species
         if self.no_change_species:
             for sp in self.no_change_species:
@@ -145,16 +160,21 @@ class PlumeReactor(ct.ExtensibleIdealGasConstPressureMoleReactor):
             omega_T = entrain_loop(self.tT, self.wT)
             omega_X = entrain_loop(self.tX, self.wX)
             # find most from ideal gas law
-            T,P = self.thermo.TP
+            T,P = self.phase.TP
             Nt = P * self.volume / ct.gas_constant / self.T
             # addition of value to energy equation for thermal entrainment
-            RHS[0] -= omega_T * (self.T - self.state_air[0]) * self.mass * self.thermo.cp_mass
+            RHS[0] -= omega_T * (self.T - self.state_air[0]) * self.mass * self.phase.cp_mass
             # addition of value for species equation entrainment
             for i in self.air_ids:
                 RHS[i+1] += omega_X * self.state_air[i+1] * Nt
 
 
 class DilutionReactor(ct.ExtensibleIdealGasConstPressureMoleReactor):
+    # NOTE: uses the 4.0 default clone=True, which reproduces the fork-era
+    # snapshot-at-construction semantics; multizone_combustor mutates the
+    # shared `fuel` Solution to the air state after constructing these
+    # reactors and relies on the reactor keeping the construction state.
+
     def __init__(self, *args, mdot, beta_da, beta_mixing, **kwargs):
         # pop variables
         self.zloc = kwargs.pop("zloc", 0.0)
@@ -199,9 +219,15 @@ class DilutionReactor(ct.ExtensibleIdealGasConstPressureMoleReactor):
         self.mf_air = np.array(value)
 
     def get_beta(self, z):
+        # a zone that has finished traversing (zloc frozen at total_length)
+        # must stop exchanging while it waits for its sibling stream — an
+        # inclusive upper bound here leaves the dilution window active at
+        # zloc == L and flushes the finished zone to pure air
+        if self.zloc >= self.total_length * self.dilution_scale_end:
+            return 0
         if self.zloc >= 0 and self.zloc <= self.total_length * self.mixing_scale:
             return self.beta_mixing
-        elif self.zloc >= self.dilution_scale_start * self.total_length and self.zloc <= self.total_length * self.dilution_scale_end:
+        elif self.zloc >= self.dilution_scale_start * self.total_length:
             return self.beta_da
         return 0
 
@@ -227,23 +253,28 @@ class DilutionReactor(ct.ExtensibleIdealGasConstPressureMoleReactor):
             raise Exception("DilutionReactor: mass_fractions_air not set")
         # current beta
         beta = self.get_beta(self.zloc)
-        mws = self.thermo.molecular_weights
-        Y = self.thermo.Y
+        mws = self.phase.molecular_weights
+        Y = self.phase.Y
         n = self.get_state()
-        rates = self.kinetics.net_production_rates
-        brhoa = beta / self.thermo.density / self.flow_area
+        rates = self.phase.net_production_rates
+        brhoa = beta / self.phase.density / self.flow_area
         # added equations for dilution
-        RHS[self.i_z] = self.mass_flow_rate / self.thermo.density / self.flow_area if self.zloc < self.total_length else 0
+        RHS[self.i_z] = self.mass_flow_rate / self.phase.density / self.flow_area if self.zloc < self.total_length else 0
         RHS[self.i_mdot] = beta * RHS[self.i_z]
         # update to energy equation for dilution
-        LHS[0] = self.thermo.cp_mass
-        RHS[0] = - np.sum(self.thermo.partial_molar_enthalpies * rates) / self.thermo.density
-        RHS[0] += brhoa * (self.enthalpy_mass_air - np.sum(self.thermo.partial_molar_enthalpies / self.thermo.molecular_weights * self.mass_fractions_air))
-        # update species equations based for dilution
-        for i in range(self.thermo.n_species):
-            RHS[i+1] = (self.mass_flow_rate * rates[i] / self.mass) # update existing RHS term
-            # add beta terms
-            RHS[i+1] += n[i+1] * brhoa + brhoa * self.mass_flow_rate / mws[i] * (self.mass_fractions_air[i] - Y[i])
+        LHS[0] = self.phase.cp_mass
+        RHS[0] = - np.sum(self.phase.partial_molar_enthalpies * rates) / self.phase.density
+        RHS[0] += brhoa * (self.enthalpy_mass_air - np.sum(self.phase.partial_molar_enthalpies / self.phase.molecular_weights * self.mass_fractions_air))
+        # species equations for a Lagrangian slug entraining air: the slug mass
+        # grows as dm/dt = brhoa * m (mirroring dmdot/dt = brhoa * mdot), so
+        #   dn_i/dt = omega_i * V + (dm/dt) * Y_air_i / W_i
+        # which reduces to dY_i/dt = W_i*omega_i/rho + brhoa*(Y_air_i - Y_i).
+        # Scaling the chemical source by mdot/mass and the entrainment source by
+        # mass_flow_rate instead of mass makes the dilution follow
+        # mdot**(-mdot/mass) rather than mdot**(-1)
+        for i in range(self.phase.n_species):
+            RHS[i+1] = rates[i] * self.volume
+            RHS[i+1] += brhoa * self.mass * self.mass_fractions_air[i] / mws[i]
 
     def before_component_index(self, name):
         if name == 'zloc':

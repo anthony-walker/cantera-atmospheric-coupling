@@ -8,6 +8,9 @@ authors = [
 ]
 description = "Cantera atmospheric coupling applications"
 requires-python = ">=3.8"
+# cantera >= 4.0.0a2 is also required; it is typically installed from source or
+# conda and deliberately not declared here so pip does not fail resolving a
+# pre-release that may be absent from PyPI
 dependencies = [
     "click",
     "sympy",
@@ -16,12 +19,22 @@ dependencies = [
     "numpy",
     "matplotlib",
     "pyyaml",
+    "scipy",
+    "h5py",
+    "pandas<3",
+    "scikit-learn",
+    "ruamel.yaml",
+    "requests",
     "pytest",
     "pytest-cov",
     "pytest-xdist",
     "pep8",
 ]
 dynamic = ["version"]
+
+[project.optional-dependencies]
+study = ["openap"]
+scrape = ["selenium"]
 
 [project.scripts]
 merger = "cac.merger:merge_commandline"

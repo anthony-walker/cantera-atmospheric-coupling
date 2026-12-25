@@ -8,8 +8,10 @@ import datetime
 import warnings
 import ruamel.yaml
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
-import pubchempy as pcp
-from rdkit import Chem
+# pubchempy and rdkit are imported lazily inside the two functions that need
+# them (update_mechanism_with_smiles_and_inchi, update_atmospheric_mechanism_
+# species): importing rdkit before Cantera loads a mechanism SIGABRTs under
+# Cantera 4.0.0a2 (C++ symbol clash with the pip rdkit build)
 import cantera as ct
 from cac.constants import DATA_DIR
 from cac.reactors import PlumeSolution
@@ -153,6 +155,7 @@ def semi_structural_to_smiles(semi_structural, functional_group_list):
 
 
 def update_mechanism_with_smiles_and_inchi(filename):
+    import pubchempy as pcp  # lazy: see note at module imports
     try:
         # open all data
         yaml = ruamel.yaml.YAML(typ='safe', pure=True)
@@ -481,6 +484,7 @@ def check_all_smiles_and_inchi_unique(filename):
         yaml.dump(mech_data, f)
 
 def update_atmospheric_mechanism_species(atmos_mech):
+    import pubchempy as pcp  # lazy: see note at module imports
     yaml = ruamel.yaml.YAML()
     yaml.default_flow_style=False
     with open(atmos_mech, "r") as f:
@@ -512,6 +516,18 @@ def nox_submechanism_merge(m1=None, m2=None, nox=["NO", "NO2", "NO3"]):
         m1 = os.path.join(DATA_DIR, "combustor.yaml")
     if m2 is None:
         m2 = os.path.join(DATA_DIR, "all-models", "gri-mech-55-325.yaml")
+    submechanism_merge(m1, m2, nox, os.path.join(DATA_DIR, "combustor-nox.yaml"))
+
+
+def submechanism_merge(m1, m2, seed_species, outfile, exclude_species=()):
+    """Merge every m2 reaction touching seed_species (and the species those
+    reactions require) into m1, writing outfile. Reactions touching any
+    exclude_species are skipped (e.g. the organosulfur OCS/CS2 tree, which is
+    irrelevant to fuel-S oxidation and carries PLOG fits Cantera rejects).
+    Elements are unioned so donor-only elements (e.g. S) load; duplicate
+    reactions between the two mechanisms are marked iteratively until the
+    merged file loads in Cantera.
+    """
     ruamel.yaml.representer.RoundTripRepresenter.ignore_aliases = lambda x, y: True
     yaml = ruamel.yaml.YAML(typ="rt")
     def represent_anymap(dumper, data):
@@ -519,32 +535,35 @@ def nox_submechanism_merge(m1=None, m2=None, nox=["NO", "NO2", "NO3"]):
         return dumper.represent_mapping(u'tag:yaml.org,2002:map', CommentedMap(data))
     # Register the representer function for the AnyMap class
     yaml.representer.add_representer(ct.AnyMap, represent_anymap)
-    # yaml.preserve_quotes = True
     yaml.default_flow_style=False
-    # yaml.sort_keys = False
     data_one = yaml.load(open(m1, "r"))
     data_two = yaml.load(open(m2, "r"))
-    mnames = [m.split(".")[0].strip() for m in [m1, m2]]
     units_match = data_one.get("units", {}) == data_two.get("units", {})
-    # get a complete list of elements
-    elements = []
-    for ds in [data_one, data_two]:
-        for ele in ds["phases"][0]["elements"]:
-            elements.append(ele)
-    elements = list(set(elements))
-    # go through species and identify matching species
-    primary_species = data_one["species"]
+    # union the elements INTO the primary phase (donor-only elements such as S
+    # would otherwise make the merged file unloadable)
+    base_elements = data_one["phases"][0]["elements"]
+    for ele in data_two["phases"][0]["elements"]:
+        if ele not in base_elements:
+            base_elements.append(ele)
     gas = ct.Solution(m2)
     all_reactions = ct.Reaction.list_from_file(m2, gas)
     additional_reactions = []
     additional_species = []
     for r in all_reactions:
-        for sp in nox:
+        touched = set(r.reactants) | set(r.products)
+        if touched & set(exclude_species):
+            continue
+        for sp in seed_species:
             if r.reactants.get(sp, False) or r.products.get(sp, False):
                 rmap = CommentedMap(r.input_data)
-                # check units
-                if not rmap.get("units", False) and not units_match:
-                    rmap.update({"units":data_two.get("units", {})})
+                # Cantera >= 4.0 reports input_data rate parameters in native
+                # SI units regardless of the donor file's units header; label
+                # them so the merged file (which keeps the base header) does
+                # not reinterpret them (unlabeled, a negative Ea in J/kmol read
+                # as cal/mol overflows kf to inf)
+                rmap["units"] = CommentedMap({"activation-energy": "J/kmol",
+                                              "length": "m", "quantity": "kmol",
+                                              "time": "s"})
                 for k, v in rmap.items():
                     if isinstance(v, ct.AnyMap):
                         rmap[k] = CommentedMap(v)
@@ -552,33 +571,75 @@ def nox_submechanism_merge(m1=None, m2=None, nox=["NO", "NO2", "NO3"]):
                 for ap in (list(r.reactants.keys())+list(r.products.keys())):
                     if ap not in additional_species:
                         additional_species.append(ap)
-
                 print(f"Adding {r}")
                 break
     unique = set(additional_species) - set(data_one["phases"][0]["species"])
-    # update species and reactions
-    for sp in unique:
+    # species kept from the base mechanism when names collide; donor species
+    # with the same name but different composition would silently alias, so
+    # warn on composition mismatches
+    base_species_by_name = {ds["name"]: ds for ds in data_one["species"]}
+    for sp in sorted(unique):
         data_one["phases"][0]["species"].append(sp)
         for ds2 in data_two["species"]:
             if ds2["name"] == sp:
                 data_one["species"].append(ds2)
                 break
+    for ds2 in data_two["species"]:
+        base = base_species_by_name.get(ds2["name"])
+        if base is not None and dict(base.get("composition", {})) != dict(ds2.get("composition", {})):
+            print(f"WARNING: species {ds2['name']} differs in composition between "
+                  f"{os.path.basename(m1)} and {os.path.basename(m2)}; keeping the base definition")
     data_one["reactions"] = data_one["reactions"] + additional_reactions
-    with open(os.path.join(DATA_DIR, "combustor-nox.yaml"), "w") as f:
-        yaml.dump({"description":data_one.pop("description", "")}, f)
-        yaml.dump({"generator":data_one.pop("generator", "")}, f)
-        yaml.dump({"input-files":data_one.pop("input-files", [])}, f)
-        yaml.dump({"cantera-version":data_one.pop("cantera-version", "3.0")}, f)
-        dt = data_one.pop("date", datetime.datetime.now())
-        if not isinstance(dt, str):
-            dt = dt.strftime("%m/%d/%Y, %H:%M:%S")
-        yaml.dump({"date":dt}, f)
-        yaml.dump({"units":data_one.pop("units", {})}, f)
-        yaml.dump({"extensions":data_one.pop("extensions", [])}, f)
-        yaml.dump({"phases":data_one.pop("phases", "")}, f)
-        yaml.dump({"species":data_one.pop("species", "")}, f)
-        for yk in data_one:
-            yaml.dump({yk: data_one[yk]}, f)
+    def write(data):
+        with open(outfile, "w") as f:
+            yaml.dump({"description":data.get("description", "")}, f)
+            yaml.dump({"generator":data.get("generator", "")}, f)
+            yaml.dump({"input-files":data.get("input-files", [])}, f)
+            yaml.dump({"cantera-version":data.get("cantera-version", "3.0")}, f)
+            dt = data.get("date", datetime.datetime.now())
+            if not isinstance(dt, str):
+                dt = dt.strftime("%m/%d/%Y, %H:%M:%S")
+            yaml.dump({"date":dt}, f)
+            yaml.dump({"units":data.get("units", {})}, f)
+            yaml.dump({"extensions":data.get("extensions", [])}, f)
+            yaml.dump({"phases":data.get("phases", "")}, f)
+            yaml.dump({"species":data.get("species", "")}, f)
+            for yk in data:
+                if yk not in ("description", "generator", "input-files", "cantera-version",
+                              "date", "units", "extensions", "phases", "species"):
+                    yaml.dump({yk: data[yk]}, f)
+    write(data_one)
+    # iteratively mark undeclared duplicates until the merged mechanism loads
+    for attempt in range(200):
+        try:
+            # downstream consumers load with transport_model=None; donor species
+            # need not carry transport data
+            ct.Solution(outfile, transport_model=None)
+            print(f"{outfile} loads cleanly "
+                  f"({len(data_one['phases'][0]['species'])} species, "
+                  f"{len(data_one['reactions'])} reactions)")
+            break
+        except ct.CanteraError as e:
+            msg = str(e)
+            ids = [int(tok) for tok in re.findall(r"reaction number (\d+)|Reaction (\d+)", msg)
+                   for tok in tok if tok]
+            eqs = re.findall(r"Undeclared duplicate reactions detected:\s*Reaction \d+: (.+?)\n", msg)
+            marked = False
+            if ids:
+                for rid in ids:
+                    if 0 <= rid - 1 < len(data_one["reactions"]):
+                        data_one["reactions"][rid - 1]["duplicate"] = True
+                        marked = True
+            if not marked and eqs:
+                for rmap in data_one["reactions"]:
+                    if rmap.get("equation") in eqs:
+                        rmap["duplicate"] = True
+                        marked = True
+            if not marked:
+                raise
+            write(data_one)
+    else:
+        raise RuntimeError(f"could not resolve duplicates in {outfile}")
 
 
 @click.command()

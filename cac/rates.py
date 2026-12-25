@@ -31,12 +31,14 @@ class ScaledArrheniusRate(ct.ExtensibleRate):
     __slots__ = ("A", "b", "Ea", "scalar", "conversion")
 
     def set_parameters(self, node, units):
-        system = ct.UnitSystem(node.get("units"))
         self.A = node["A"]
         self.b = node["b"]
         self.Ea = node["Ea"]
         self.scalar = node.get("scalar", 1)
-        self.conversion = system.convert_rate_coeff_to(1, units)
+        # node.units is the effective unit system including any per-reaction
+        # units directive, which Cantera consumes before the node reaches
+        # Python (a plain node.get("units") is always None here)
+        self.conversion = node.units.convert_rate_coeff_to(1, units)
 
     def get_parameters(self, node):
         node["A"] = self.A
@@ -72,8 +74,7 @@ class ZenithAngleRate(ct.ExtensibleRate):
         self.m = node["m"]
         self.n = node["n"]
         self.scalar = node.get("scalar", 1)
-        system = ct.UnitSystem(node.get("units"))
-        self.conversion = system.convert_rate_coeff_to(1, units)
+        self.conversion = node.units.convert_rate_coeff_to(1, units)
 
     def get_parameters(self, node):
         node["l"] = self.ell
@@ -87,26 +88,47 @@ class ZenithAngleRate(ct.ExtensibleRate):
 
 
 class FunctionData(ct.ExtensibleRateData):
-    __slots__ = ("thermo")
+    __slots__ = ("thermo", "state", "T", "M", "Y", "ro2_sums")
 
     def __init__(self):
         self.thermo = None
+        self.state = None
+        self.T = None
+        self.M = None
+        self.Y = None
+        self.ro2_sums = {}
 
     def update(self, gas):
-        if self.thermo != gas:
-            self.thermo = gas
+        # the rate functions consume T, M, RO2, and species concentrations,
+        # all determined by the state vector — recompute whenever it changes.
+        # (The old identity compare `self.thermo != gas` was True only on the
+        # first call, freezing every function-rate for the rest of the run.)
+        # T/M/Y are cached here once per state change because reading them
+        # through the Cython properties inside every FunctionRate.eval call
+        # (517 rates x full 854-species Y copies) dominated production
+        # runtime (~98% of CPU, profiled 2026-08-13).
+        self.thermo = gas
+        if self.state is None or not np.array_equal(self.state, gas.state):
+            self.state = np.copy(gas.state)
+            self.T = gas.T
+            self.M = getattr(gas, "M", None)
+            self.Y = gas.Y
+            self.ro2_sums = {}  # shared per-ro2file sums, filled lazily
             return True
-        else:
-            return False
+        return False
 
 @ct.extension(name="function-rate", data=FunctionData)
 class FunctionRate(ct.ExtensibleRate):
-    __slots__ = ("function", "pyfile", "ro2_species", "fargs", "conversion")
+    __slots__ = ("function", "pyfile", "ro2_species", "fargs", "conversion",
+                 "ro2_file", "ro2_idx", "arg_plan")
 
     def set_parameters(self, node, units):
         fcn_name = node["function"]
         # get ro2_species
         ro2_sumfile = node.get("ro2file", "")
+        self.ro2_file = ro2_sumfile
+        self.ro2_idx = None
+        self.arg_plan = None
         prefix = ro2_sumfile.split("-")[0]
         ro2_sumfile = os.path.join(DATA_DIR, prefix, ro2_sumfile)
         with open(ro2_sumfile, "r") as f:
@@ -127,31 +149,61 @@ class FunctionRate(ct.ExtensibleRate):
         # assign function
         self.function = mcm_complex_funcs[fcn_name]
         self.fargs = inspect.getfullargspec(self.function).args
-        system = ct.UnitSystem(node.get("units"))
-        self.conversion = system.convert_rate_coeff_to(1, units)
+        self.conversion = node.units.convert_rate_coeff_to(1, units)
 
 
     def get_parameters(self, node):
         node["function"] = self.function.__name__
 
 
+    def _build_plan(self, gas):
+        # resolve species names to indices once; string lookups per eval were
+        # the production hot spot
+        plan = []
+        for a in self.fargs:
+            if a == "T":
+                plan.append((0, 0))
+            elif a == "RO2":
+                plan.append((1, 0))
+            elif a == "M":
+                plan.append((2, 0))
+            else:
+                plan.append((3, gas.species_index(a)))
+        if self.ro2_species and any(k == 1 for k, _ in plan):
+            self.ro2_idx = [gas.species_index(sp) for sp in self.ro2_species]
+        self.arg_plan = plan
+
     def eval(self, data):
-        # set ro2 sum to 0
+        if self.arg_plan is None:
+            self._build_plan(data.thermo)
+        # RO2 sum is identical for every rate sharing the ro2file — compute it
+        # once per state change and share it through the data object.
+        # NOTE: mass-fraction weighting (Y*M) is NOT a physical number density
+        # (that would be X*M), but the AtChemOnline reference in
+        # cac/data/verification was configured from gas.Y values (see
+        # Xatms.txt generation), so both sides of the MCM verification share
+        # this convention and switching to X here alone degrades the
+        # comparison; regenerate the AtChem reference before changing it
         ro2_frac = 0
-        if "RO2" in self.fargs:
-            for sp in self.ro2_species:
-                ro2_frac += data.thermo.Y[data.thermo.species_index(sp)]
+        if self.ro2_idx is not None:
+            ro2_frac = data.ro2_sums.get(self.ro2_file)
+            if ro2_frac is None:
+                Y = data.Y
+                ro2_frac = 0.0
+                for i in self.ro2_idx:
+                    ro2_frac += Y[i]
+                data.ro2_sums[self.ro2_file] = ro2_frac
         # evaluate the function
         built_args = []
-        for a in self.fargs:
-            if "T" == a:
-                built_args.append(data.thermo.T)
-            elif "RO2" == a:
-                built_args.append(ro2_frac * data.thermo.M)
-            elif  "M" == a:
-                built_args.append(data.thermo.M)
+        for kind, idx in self.arg_plan:
+            if kind == 0:
+                built_args.append(data.T)
+            elif kind == 1:
+                built_args.append(ro2_frac * data.M)
+            elif kind == 2:
+                built_args.append(data.M)
             else:
-                built_args.append(data.thermo.Y[data.thermo.species_index(a)] * data.thermo.M)
+                built_args.append(data.Y[idx] * data.M)
         # convert based on argument length
         rate = self.function(*built_args) * self.conversion
         return rate

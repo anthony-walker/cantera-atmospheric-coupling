@@ -20,9 +20,13 @@ H2O2: 2.4e-5
 NO2: 3.14e-2
 NO3: 8.9e-9
 N2O5: 1.0e-5
-HNO2: 3.4e-7
+# MCM species naming: HONO (Garmory Table lists HNO2); HO2NO2 (HNO4)
+HONO: 3.4e-7
 HNO3: 2.0e-3
-HNO4: 1.1e-4
+HO2NO2: 1.1e-4
 CO: 4.0e-2
 CO2: 3.3e2
 SO2: 9.1e-6
+# upper-troposphere methane background (not in Garmory's table; atmosphere.yaml
+# carries full CH4 chemistry and a zero background disables it entirely)
+CH4: 1.9e0

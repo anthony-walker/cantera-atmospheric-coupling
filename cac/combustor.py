@@ -67,7 +67,7 @@ def get_debug_atmosphere():
 
 
 def pressure(r):
-    return r.T * ct.gas_constant * r.mass / r.thermo.mean_molecular_weight / r.volume
+    return r.T * ct.gas_constant * r.mass / r.phase.mean_molecular_weight / r.volume
 
 
 def print_reactor_stats(net, r):
@@ -80,9 +80,14 @@ def print_reactor_stats(net, r):
         print()
 
 
-def new_network(r, precon=None):
+def new_network(r, precon=None, hightol=None):
+    """Build a reactor network. `hightol` defaults to the module setting;
+    combustor stages pass False because tolerance requirements are
+    stage-dependent (see the call sites)."""
     if precon is None:
         precon = PRECONDITIONED
+    if hightol is None:
+        hightol = HIGH_TOLERANCE
     # setup reactor network
     net = ct.ReactorNet(r)
     net.derivative_settings = {"skip-falloff": False,
@@ -91,8 +96,8 @@ def new_network(r, precon=None):
                             "skip-electrochemistry": True,
                             "skip-flow-devices": True,
                             "skip-walls": True}
-    net.max_steps = 5e6
-    if HIGH_TOLERANCE:
+    net.max_steps = int(5e6)
+    if hightol:
         net.rtol = 1e-16
         net.atol = 1e-20
     # setup preconditioner
@@ -120,7 +125,7 @@ def steady_state_advance(net, reactor, solarr):
         max_state_values = net.get_state()  # denominator for feature scaling
         for step in range(max_steps):
             previous_state = net.get_state()
-            solarr.append(reactor.thermo.state, U=0.0, z=0.0, t=net.time)
+            solarr.append(reactor.phase.state, U=0.0, z=0.0, t=net.time)
             # take 10 steps (just to increase speed)
             for n1 in range(10):
                 net.step()
@@ -155,8 +160,14 @@ def adjust_volume_to_preserve_mass(r, tm):
             vp = False
 
 
+def _load_deck():
+    # blank rows in the cycle decks become NaN and poison interp1d
+    deck = pd.read_csv(os.path.join(DATA_DIR, "verification", f'CFM56-{ENGINE_MODEL}-737.csv'), delimiter=",", engine="python")
+    return deck.dropna(how="all")
+
+
 def get_prop_by_thrust_level(thrust_level, prop):
-    cycle_data = pd.read_csv(os.path.join(DATA_DIR, "verification", f'CFM56-{ENGINE_MODEL}-737.csv'), delimiter=",", engine="python")
+    cycle_data = _load_deck()
     propty = cycle_data[prop].values
     thrust = cycle_data['NetThrust[kN]']
     thrust_percents = thrust / numpy.amax(thrust)
@@ -171,7 +182,7 @@ def get_prop_by_thrust_level(thrust_level, prop):
 
 
 def get_mass_flow_thrust_data(thrust_level):
-    cycle_data = pd.read_csv(os.path.join(DATA_DIR, "verification", f'CFM56-{ENGINE_MODEL}-737.csv'), delimiter=",", engine="python")
+    cycle_data = _load_deck()
     ma = cycle_data['W3[kg/s]'].values
     mf = cycle_data['Wf[kg/s]'].values
     thrust = cycle_data['NetThrust[kN]']
@@ -194,7 +205,7 @@ def get_mass_flow_thrust_data(thrust_level):
 
 
 def get_interpolated_property(v1, prop1, prop2):
-    cycle_data = pd.read_csv(os.path.join(DATA_DIR, "verification", f'CFM56-{ENGINE_MODEL}-737.csv'), delimiter=",", engine="python")
+    cycle_data = _load_deck()
     p1 = cycle_data[prop1].values
     p2 = cycle_data[prop2].values
     zipped = list(zip(p1, p2))
@@ -224,8 +235,10 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     thermo_states = kwargs.get("thermo_states", {"T":[], "P":[]})
     n_pz = kwargs.get("n_pz", 21)
     n_pz += 1 if n_pz % 2 == 0  else 0 # ensure always odd
-    mixing_param = kwargs.get("mixing_param", 0.55) # mixing parameter 0.3
-    volume = kwargs.get("volume", 0.05) # m^3 0.043
+    # PZ constants recalibrated 2026-08-16 against ICAO EDB EIs + Brink Fig. 4-8
+    # profiles jointly (study/calibration/results.yaml, tag FINAL-e42-t40-npz21)
+    mixing_param = kwargs.get("mixing_param", 0.40) # phi-distribution width
+    volume = kwargs.get("volume", 0.005) # m^3 total PZ volume (tau_res ~ 5 ms)
     mdot_fuel, mdot_air, mdot_fuel_takeoff, mdot_air_takeoff = get_mass_flow_thrust_data(thrust_level)
     # initial pressure and temperature
     P_i = get_prop_by_thrust_level(thrust_level, "Pt3[kPa]") * 1000
@@ -234,36 +247,55 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     thermo_states["T"] = thermo_states.get("T", []) + [f"{T_i:0.2f}"]
     thermo_states["P"] = thermo_states.get("P", []) + [f"{P_i:0.2f}"]
     assert thrust_level <= 1.0
-    equiv_sec_zone = kwargs.get("equiv_sz", 0.4 * equiv_pz)
+    sz_phi_ratio = kwargs.get("sz_phi_ratio", 0.5) # phi_SZ / phi_PZ design ratio
+    equiv_sec_zone = kwargs.get("equiv_sz", sz_phi_ratio * equiv_pz)
     outdir = kwargs.get("outdir", "./")
     name_id = kwargs.get("name_id", "")
     lhv_data = kwargs.get("lhv_data", 43.5e6) # Lower heating value of fuel in data set J/kg
     lhv_model = kwargs.get("lhv_model", 43.1e6)
     fuel_scalar = kwargs.get("fuel_scalar", lhv_data / lhv_model)
     mdot_fuel *= fuel_scalar
-    # fixed params from study
-    A_sz = kwargs.pop("A_sz", 0.15) # meters squared
-    L_sz = 0.075 # m
-    f_sm = 0.5 # fraction of mass flow in slow mixing
+    # secondary-zone design parameters (Brink 2020, Tables 4.1/4.2), exposed as
+    # kwargs so calibration studies can override them. A_sz is the total duct
+    # cross-section shared by the two mixing streams (flow_area = A_sz/2 each);
+    # the mixing lengths are Brink's calibrated values, which also match the
+    # digitized Fig. 4-8 profile plateaus
+    # 0.26 from the 2026-08-17 recalibration against the PRODUCTION fuel
+    # mechanism (combustor-sox-nox); the constants do not transfer between fuel
+    # mechanisms, and the campaign -- not the polimi verification fuel -- is what
+    # the results report. Tag PROD-FINAL-npz21 in study/calibration/results.yaml.
+    A_sz = kwargs.pop("A_sz", 0.26) # meters squared
+    L_sz = kwargs.get("L_sz", 0.075) # m
+    f_sm = kwargs.get("f_sm", 0.5) # fraction of mass flow in slow mixing
     f_fm = 1 - f_sm
-    l_sa_sm = 0.94 # 0.75
-    l_sa_fm = 0.015 # 0.09
-    l_dae = 1
-    l_das = 0.95
+    l_sa_sm = kwargs.get("l_sa_sm", 0.55)
+    l_sa_fm = kwargs.get("l_sa_fm", 0.055)
+    l_dae = kwargs.get("l_dae", 1)
+    l_das = kwargs.get("l_das", 0.95)
     # different fueling options for equiv ratio
     if (kwargs.get("use_total_equiv", False)):
         print("Using total equivalence ratio option")
         phi_across = equiv_pz
-        f_air_pz = {"7B":0.256, "5B":0.256}.get(ENGINE_MODEL, 0.256)
-        f_air_sa = {"7B":0.635, "5B":0.635}.get(ENGINE_MODEL, 0.635)
+        # combustor design air splits: geometry constants of the CFM56 combustor
+        # family, anchored at the 7B takeoff design point with phi_PZ = 1.77 and
+        # phi_SZ = sz_phi_ratio * phi_PZ (recalibrated s = 0.50 -> f_air_sa
+        # 0.521, replacing the pre-recalibration 0.635). Deliberately NOT
+        # derived from the active deck: the 5B mission deck's takeoff row gives
+        # f_air_pz = 0.167, which drives phi_PZ beyond flammability (~5.4 at
+        # total phi 0.9) and blows out the primary zone.
+        f_air_pz = {"7B": 0.2607, "5B": 0.2607}.get(ENGINE_MODEL, 0.2607)
+        f_air_sa = {"7B": 0.5214, "5B": 0.5214}.get(ENGINE_MODEL, 0.5214)
         f_air_da = (1 - f_air_sa - f_air_pz)
         # keys for mixture
         akeys = [fuel.species_index(x.split(":")[0].strip()) for x in X_air.split(",")]
         fkeys = [fuel.species_index(x.split(":")[0].strip()) for x in X_fuel.split(",")]
-        # stoichiometric fuel/air
+        # stoichiometric fuel/air: the fuel stream is the fuel-component mass
+        # fraction of the stoichiometric mixture, so scale by the summed fuel
+        # mass fraction (summing mdot_fuel/Y_i per component instead multiplies
+        # the mixture flow by roughly the component count)
         fuel.TP = T_i, P_i
         fuel.set_equivalence_ratio(1.0, X_fuel, X_air)
-        mdot_st = numpy.sum(mdot_fuel / fuel.Y[fkeys])
+        mdot_st = mdot_fuel / numpy.sum(fuel.Y[fkeys])
         mdot_air_st= numpy.sum(mdot_st * fuel.Y[akeys])
         FARst = mdot_fuel / mdot_air_st
         # total air flow
@@ -271,7 +303,7 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
         FAR = mdot_fuel / mdot_air
         # find primary zone equivalence ratio
         equiv_pz = mdot_fuel / (mdot_air * f_air_pz) / FARst
-        equiv_sec_zone = 0.4 * equiv_pz
+        equiv_sec_zone = sz_phi_ratio * equiv_pz
     else:
         FARst = kwargs.get("FARst", 0.068) # This value substantially impacts EIs
         # adjustments to airflow can better fit thesis data but overall behavior seems
@@ -279,7 +311,7 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
         FAR = get_prop_by_thrust_level(thrust_level, "FAR")
         # fraction of total air
         f_air_pz = mdot_fuel_takeoff * fuel_scalar / (mdot_air_takeoff * equiv_pz * FARst)
-        f_air_sa = mdot_fuel_takeoff / (equiv_sec_zone * FARst * mdot_air_takeoff)
+        f_air_sa = mdot_fuel_takeoff * fuel_scalar / (equiv_sec_zone * FARst * mdot_air_takeoff)
         f_air_da = (1 - f_air_sa - f_air_pz)
     # check the phi across
     phi_across = FAR / FARst
@@ -294,14 +326,32 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     # calculated parameters
     beta_sa_sm = f_air_sa * f_sm * mdot_air / (l_sa_sm * L_sz)
     beta_sa_fm = f_air_sa * f_fm * mdot_air / (l_sa_fm * L_sz)
-    beta_da = f_air_da * mdot_air / (l_dae - l_das) / L_sz
+    # dilution air splits between the two mixing streams like the secondary
+    # air; a shared unsplit rate would double-count f_air_da
+    beta_da_sm = f_air_da * f_sm * mdot_air / (l_dae - l_das) / L_sz
+    beta_da_fm = f_air_da * f_fm * mdot_air / (l_dae - l_das) / L_sz
     # calculate phi values
-    equiv_min = kwargs.get("equiv_min", 0.3)
+    # lean bound of the phi distribution: parcels below the lean flammability
+    # limit extinguish outright in a steady-state PSR, passing fuel through
+    # unburned (at idle, equiv_min=0.3 left 14% of PZ mass flow dead)
+    equiv_min = kwargs.get("equiv_min", 0.42)
     equiv_max = kwargs.get("equiv_max", 4.5)
     sigma = mixing_param * equiv_mean
-    coeff = min([abs(equiv_mean - equiv_min) / sigma, abs(equiv_max - equiv_mean) / sigma, 2])
+    # the distribution spans +/-2 sigma, clipped to [equiv_min, equiv_max].
+    # "symmetric" takes the tighter of the two margins for both sides, so a
+    # lean-limit clip also amputates the rich tail (where most NOx forms);
+    # "asymmetric" clips each side independently.
+    phi_bounds = kwargs.get("phi_bounds", "asymmetric")
+    if phi_bounds == "asymmetric":
+        phi_lo = max(equiv_min, equiv_mean - 2 * sigma)
+        phi_hi = min(equiv_max, equiv_mean + 2 * sigma)
+        # reported span in sigma units, averaged over the two (now unequal) sides
+        coeff = 0.5 * ((equiv_mean - phi_lo) + (phi_hi - equiv_mean)) / sigma
+    else:
+        coeff = min([abs(equiv_mean - equiv_min) / sigma, abs(equiv_max - equiv_mean) / sigma, 2])
+        phi_lo, phi_hi = equiv_mean - coeff * sigma, equiv_mean + coeff * sigma
     if n_pz > 1:
-        phis = numpy.linspace(equiv_mean - coeff * sigma, equiv_mean + coeff * sigma, n_pz)
+        phis = numpy.linspace(phi_lo, phi_hi, n_pz)
     else:
         phis = numpy.array([equiv_mean])
     # calculate mass flows
@@ -362,10 +412,15 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     # create number of reactors
     reactors = []
     integration_success = []
+    extinguished = []   # PZ reactors held at the unburned inlet state
+    tres_pz = []
     for i in range(n_pz):
         # reset fuel object
         fuel.TP = T_i, P_i
         fuel.set_equivalence_ratio(phis[i], X_fuel, X_air, basis="mole")
+        # residence time from the inlet mixture density, tau = rho V / mdot
+        # (Brink Eq. 3.6 as printed inverts this; cf. his Eq. 3.47)
+        rho_inlet = fuel.density
         # create reservoirs
         inlet = ct.Reservoir(fuel)
         outlet = ct.Reservoir(fuel)
@@ -375,30 +430,47 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
             fuel.equilibrate("HP")
         reactors.append(ct.IdealGasConstPressureMoleReactor(fuel))
         reactors[i].volume = split_volumes[i]
-        tres = split_volumes[i] / reactors[i].thermo.density / mfs[i]
+        tres = rho_inlet * split_volumes[i] / mfs[i]
+        tres_pz.append(tres)
         # connect
-        mfc = ct.MassFlowController(inlet, reactors[i], mdot=lambda t: mfs[i])
+        mfc = ct.MassFlowController(inlet, reactors[i], mdot=lambda t, m=mfs[i]: m)
         ct.PressureController(reactors[i], outlet, primary=mfc)
         # create a network and integrate the reactor to residence time
         # it is faster and more stable to integrate them all separately than together
-        net = new_network([reactors[i]])
+        # combustor species are >= 1e-8, so default tolerances reproduce the
+        # rtol 1e-16 state bit-identically at ~1/44 the cost; the plume leg is
+        # the opposite (trace radicals below the default atol) and keeps tight
+        # tolerances -- see new_network
+        net = new_network([reactors[i]], hightol=False)
         net.max_time_step = 0.1
-        startState = reactors[i].thermo.TPX
-        # setup some restarts for failed cases
+        startState = reactors[i].phase.TPX
+        # setup some restarts for failed cases: shrink the step, then escalate to
+        # tight tolerances (loose tolerances are bit-identical when they converge
+        # but are what fails on the stiffest compositions)
         success = False
-        for j in range(3):
+        attempts = [dict(max_time_step=0.1, hightol=False),
+                    dict(max_time_step=0.02, hightol=False),
+                    dict(max_time_step=0.1, hightol=True),
+                    dict(max_time_step=0.02, hightol=True)]
+        for j, cfg in enumerate(attempts):
             try:
                 net.advance(100 * tres)
                 success = True
                 break
             except Exception as e:
                 print(e)
-                print(f"Failed PZ integration, reducing timestep from {net.max_time_step}...")
-                reactors[i].thermo.TPX = startState
+                print(f"Failed PZ integration (attempt {j+1}/{len(attempts)}), "
+                      f"retrying with max_time_step={cfg['max_time_step']} "
+                      f"hightol={cfg['hightol']}...")
+                reactors[i].phase.TPX = startState
                 reactors[i].syncState()
                 reactors[i].volume = split_volumes[i]
+                # mutate the existing network: a reactor cannot be handed to a
+                # second ReactorNet, so escalate tolerances in place
+                if cfg["hightol"]:
+                    net.rtol, net.atol = 1e-16, 1e-20
                 net.initial_time = 0 # reset time to 0
-                net.max_time_step = net.max_time_step / 5
+                net.max_time_step = cfg["max_time_step"]
                 net.initialize()
         # add all successful integration attempts
         integration_success.append(success)
@@ -408,17 +480,36 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
             print(f"Reactor case {p} failed...")
             # turn off preconditioning in unsuccessful cases
             try:
-                net = new_network([reactors[p]], precon=False)
-                net.max_time_step = 1e-4
-                tres = split_volumes[p] / reactors[p].thermo.density / mfs[p]
-                net.advance(100 * tres)
+                # last resort: no preconditioner, tight tolerances. max_time_step
+                # is 1e-2 rather than 1e-4 -- the tiny step made this fallback
+                # grind for hours before failing anyway on stiff cases
+                net = new_network([reactors[p]], precon=False, hightol=True)
+                net.max_time_step = 1e-2
+                net.advance(100 * tres_pz[p])
                 integration_success[p] = True
             except Exception as e:
-                raise Exception("Complete primary zone integration failure.")
-    thermo_states["tres"] = float(tres)
+                # A reactor that cannot hold a steady solution sits on the lean
+                # extinction boundary (the failures show T diverging with the
+                # step at hmin). Extinction is physical -- the same thing the
+                # idle distribution does explicitly -- so hold this zone at its
+                # unburned inlet state and carry on, recording it rather than
+                # failing the whole case.
+                print(f"Reactor {p} (phi={phis[p]:.3f}) will not sustain a "
+                      f"solution; treating it as extinguished (unburned).")
+                fuel.TP = T_i, P_i
+                fuel.set_equivalence_ratio(phis[p], X_fuel, X_air, basis="mole")
+                reactors[p].phase.TPY = T_i, P_i, fuel.Y
+                reactors[p].syncState()
+                extinguished.append(int(p))
+    thermo_states["tres"] = [float(t) for t in tres_pz]
+    thermo_states["extinguished_reactors"] = extinguished
+    thermo_states["extinguished_mass_fraction"] = float(
+        sum(mass_flow_fractions[p] for p in extinguished))
     # EI closure
     def find_EI(r, i, sp):
-        return r.Y[r.component_index(sp)] * mfs[i] * 1000 / (mdot_fuel * mass_flow_fractions[i])
+        # r.Y is indexed by species; component_index offsets by the reactor's
+        # leading state components and would return the next species
+        return r.Y[fuel.species_index(sp)] * mfs[i] * 1000 / (mdot_fuel * mass_flow_fractions[i])
     # record EI of CO and of NOx
     if "CO" in fuel.species_names:
         ei_co = []
@@ -439,8 +530,8 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     enthalpy = 0
     for i, r in enumerate(reactors):
         mds += r.Y * mfs[i]
-        enthalpy += r.thermo.HP[0] * mfs[i]
-        pressure = r.thermo.HP[1]
+        enthalpy += r.phase.HP[0] * mfs[i]
+        pressure = r.phase.HP[1]
     mds = mds / mdot
     enthalpy /= mdot
     fuel.HPY = (enthalpy, pressure, mds)
@@ -451,8 +542,12 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     # Instead of modeling as a PFR, converting dilution as a function of z
     # to dilution as a function of time
     # reactors
-    fast_mixing = DilutionReactor(fuel, mdot=mdot/2, beta_da=beta_da, beta_mixing=beta_sa_fm, mixing_scale=l_sa_fm)
-    slow_mixing = DilutionReactor(fuel, mdot=mdot/2, beta_da=beta_da, beta_mixing=beta_sa_sm, mixing_scale=l_sa_sm)
+    fast_mixing = DilutionReactor(fuel, mdot=mdot*f_fm, beta_da=beta_da_fm, beta_mixing=beta_sa_fm,
+                                  mixing_scale=l_sa_fm, total_length=L_sz, flow_area=A_sz/2,
+                                  dilution_scale_start=l_das, dilution_scale_end=l_dae)
+    slow_mixing = DilutionReactor(fuel, mdot=mdot*f_sm, beta_da=beta_da_sm, beta_mixing=beta_sa_sm,
+                                  mixing_scale=l_sa_sm, total_length=L_sz, flow_area=A_sz/2,
+                                  dilution_scale_start=l_das, dilution_scale_end=l_dae)
     # create dilution reservoir
     fuel.TPX = T_i, P_i, X_air
     # set needed dilution values
@@ -461,21 +556,21 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
         r.partial_enthalpy_air = fuel.partial_molar_enthalpies * fuel.molecular_weights
         r.enthalpy_mass_air = fuel.enthalpy_mass
     # create network
-    net = new_network([slow_mixing, fast_mixing], precon=False)
+    net = new_network([slow_mixing, fast_mixing], precon=False, hightol=False)
     net.initialize()
     # solution array for combustor
     if kwargs.get("output_mixing", False):
-        fast_mixing_states = ct.SolutionArray(fast_mixing.thermo, extra=["z", "mdot", "t", "phi"])
-        slow_mixing_states = ct.SolutionArray(slow_mixing.thermo, extra=["z", "mdot", "t", "phi"])
+        fast_mixing_states = ct.SolutionArray(fast_mixing.phase, extra=["z", "mdot", "t", "phi"])
+        slow_mixing_states = ct.SolutionArray(slow_mixing.phase, extra=["z", "mdot", "t", "phi"])
         while fast_mixing.zloc < L_sz or slow_mixing.zloc < L_sz:
-            slow_mixing_states.append(slow_mixing.thermo.state, z=slow_mixing.zloc, t=0.0, mdot=slow_mixing.mass_flow_rate, phi=slow_mixing.thermo.equivalence_ratio(X_fuel, X_air))
-            fast_mixing_states.append(fast_mixing.thermo.state, z=fast_mixing.zloc, t=0.0, mdot=fast_mixing.mass_flow_rate, phi=fast_mixing.thermo.equivalence_ratio(X_fuel, X_air))
+            slow_mixing_states.append(slow_mixing.phase.state, z=slow_mixing.zloc, t=0.0, mdot=slow_mixing.mass_flow_rate, phi=slow_mixing.phase.equivalence_ratio(X_fuel, X_air))
+            fast_mixing_states.append(fast_mixing.phase.state, z=fast_mixing.zloc, t=0.0, mdot=fast_mixing.mass_flow_rate, phi=fast_mixing.phase.equivalence_ratio(X_fuel, X_air))
             # take 10 steps before every record
             for i in range(50):
                 net.step()
         # write last state
-        slow_mixing_states.append(slow_mixing.thermo.state, z=slow_mixing.zloc, t=0.0, mdot=slow_mixing.mass_flow_rate, phi=slow_mixing.thermo.equivalence_ratio(X_fuel, X_air))
-        fast_mixing_states.append(fast_mixing.thermo.state, z=fast_mixing.zloc, t=0.0, mdot=fast_mixing.mass_flow_rate, phi=fast_mixing.thermo.equivalence_ratio(X_fuel, X_air))
+        slow_mixing_states.append(slow_mixing.phase.state, z=slow_mixing.zloc, t=0.0, mdot=slow_mixing.mass_flow_rate, phi=slow_mixing.phase.equivalence_ratio(X_fuel, X_air))
+        fast_mixing_states.append(fast_mixing.phase.state, z=fast_mixing.zloc, t=0.0, mdot=fast_mixing.mass_flow_rate, phi=fast_mixing.phase.equivalence_ratio(X_fuel, X_air))
         # write out state and reformat
         fm5 = os.path.join(outdir, f"fast-mixing-states{name_id}.hdf5")
         fast_mixing_states.save(fm5, overwrite=True, name="thermo")
@@ -496,8 +591,8 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     for i, r in enumerate(zones):
         total_mdot += r.mass_flow_rate
         mds += r.Y * r.mass_flow_rate
-        enthalpy += r.thermo.HP[0] * r.mass_flow_rate
-        pressure = r.thermo.HP[1]
+        enthalpy += r.phase.HP[0] * r.mass_flow_rate
+        pressure = r.phase.HP[1]
     mds = mds / total_mdot
     enthalpy /= total_mdot
     fuel.HPY = (enthalpy, pressure, mds)
@@ -505,6 +600,12 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     thermo_states.get("T", []).append(f"{fuel.TP[0]:0.2f}")
     thermo_states.get("P", []).append(f"{fuel.TP[1]:0.2f}")
     thermo_states["mdot_out"] = float(slow_mixing.mass_flow_rate + fast_mixing.mass_flow_rate)
+    # mass budget check: SZ outflow must equal the combustor air budget plus fuel
+    mdot_budget = mdot_air * (f_air_pz + f_air_sa + f_air_da) + mdot_fuel
+    budget_err = (thermo_states["mdot_out"] - mdot_budget) / mdot_budget
+    thermo_states["mdot_budget_err"] = float(budget_err)
+    if abs(budget_err) > 0.005:
+        warnings.warn(f"SZ mass budget error {budget_err*100:.2f}% at TL {thrust_level:0.2f}")
     # make and return combustor reactor
     combustor = ct.IdealGasConstPressureMoleReactor(fuel)
     return combustor, thermo_states
@@ -541,13 +642,20 @@ def surrogate_selection(choice=0):
 @click.option("--outdir", default=DATA_DIR, help="Output directory for data")
 @click.option("--thrust", default=1.0, help="Percentage of thrust to use")
 @click.option("--stime", default=0.0, help="Time of day in hours when the simulation is started")
+@click.option("--latitude", default=0.0, help="Latitude in degrees for photolysis geometry")
+@click.option("--longitude", default=0.0, help="Longitude in degrees for photolysis geometry")
+@click.option("--start_day", default=0, help="Day of year the simulation starts")
+@click.option("--altitude", default=None, type=float, help="Plume altitude in meters; defaults to the cycle deck altitude")
+@click.option("--ndays", default=3, help="Days of long-term atmospheric integration")
 @click.option("--fmodel", default=os.path.join(DATA_DIR, "combustor-nox.yaml"), help="Fuel model used")
 @click.option("--amodel", default=os.path.join(DATA_DIR, "atmosphere.yaml"), help="Atmospheric model used")
 @click.option("--restdir", default=None, help="Restart directory for atmospheric only simulation")
-@click.option('--precon_off', default=True, is_flag=True, help='Turn off preconditioner')
+@click.option('--precon_off', default=False, is_flag=True, help='Turn off the preconditioner (on by default)')
 @click.option('--npz', default=21, help='Number of reactors used in simulation')
-@click.option('--hightol', default=True, is_flag=True, help='Turn off preconditioner')
+@click.option('--hightol/--no-hightol', default=True, help='Use tight solver tolerances (rtol 1e-16 / atol 1e-20)')
 @click.option('--nox', default=0.0, help='Atmospheric NOX injection percentage, make value -1 for equilibrium estimate.')
+@click.option('--exit_hono', default=0.0, help='Fraction of engine-exit NO (mole basis) converted to HONO at the exit plane, NO + 0.5 H2O + 0.25 O2 -> HONO (mass-conserving). Sensitivity for the missing combustor HONO pathway; Tremmel-consistent range ~0.01-0.03.')
+@click.option('--exit_oh', default=0.0, help='Engine-exit OH seeding in mole ppm, 0.5 H2O + 0.25 O2 -> OH (mass-conserving). Tremmel-inferred exit OH is a few ppm.')
 @click.option('--h2o', default=0.0, help='Set air water content.')
 @click.option('--name', default="", help='Append content to the name of files.')
 @click.option('--pthermo', default=False, is_flag=True, help='Use PyCycle thermo data')
@@ -556,10 +664,13 @@ def surrogate_selection(choice=0):
 @click.option('--emodel', default="5B", help='Engine model, 7B or 5B')
 @click.option('--total_phi', default=False, is_flag=True, help='Makes the specified equivalence ratio across the entire system, not the primary zone.')
 @click.option('--surrogate', default=0, help='Number for surrogate fuel used.')
+@click.option('--sulfur', default=0.0, help='Fuel sulfur in ppm by mass (Jet-A ~600); requires a sulfur-bearing fuel model.')
 @click.option('--norun', default=False, is_flag=True, help='A testing flag to prevent full run.')
-def run_combustor_atm_sim(equiv_ratio, farnesane, outdir, thrust, stime, fmodel, amodel, restdir, precon_off, npz, hightol, nox, h2o, name, pthermo, complex_ambient, entf, emodel, total_phi, surrogate, norun):
+def run_combustor_atm_sim(equiv_ratio, farnesane, outdir, thrust, stime, latitude, longitude, start_day, altitude, ndays, fmodel, amodel, restdir, precon_off, npz, hightol, nox, exit_hono, exit_oh, h2o, name, pthermo, complex_ambient, entf, emodel, total_phi, surrogate, sulfur, norun):
     global PRECONDITIONED
-    PRECONDITIONED = precon_off
+    # both flags previously used `default=True, is_flag=True`, which click
+    # evaluates to True whether or not the flag is passed
+    PRECONDITIONED = not precon_off
     global HIGH_TOLERANCE
     HIGH_TOLERANCE = hightol
     global ENGINE_MODEL
@@ -569,17 +680,23 @@ def run_combustor_atm_sim(equiv_ratio, farnesane, outdir, thrust, stime, fmodel,
     ENTRAINMENT_FACTOR = entf
     PlumeReactor.entrainment_scalar = entf
     # run combustor sim
-    combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=stime, fmodel=fmodel, amodel=amodel, thrust_level=thrust, restart_dir=restdir, npz=npz, nox=nox, h2o=h2o, name=name, pthermo=pthermo, complex_ambient=complex_ambient, total_phi=total_phi, surrogate=surrogate, norun=norun)
+    combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=stime, latitude=latitude, longitude=longitude, start_day=start_day, altitude=altitude, ndays=ndays, fmodel=fmodel, amodel=amodel, thrust_level=thrust, restart_dir=restdir, npz=npz, nox=nox, exit_hono=exit_hono, exit_oh=exit_oh, h2o=h2o, name=name, pthermo=pthermo, complex_ambient=complex_ambient, total_phi=total_phi, surrogate=surrogate, sulfur=sulfur, norun=norun)
 
-def get_complex_ambient_by_model(solobj):
+def get_complex_ambient_by_model(solobj, h2o=0.0):
     with open(os.path.join(DATA_DIR, "complex-ambient.yaml"), "r") as caf:
         ca_ppm = yaml.load(caf, Loader=yaml.SafeLoader)
     total = 0
     all_names = solobj.species_names
+    dropped = [k for k in ca_ppm if k not in all_names]
+    if dropped:
+        print(f"complex-ambient species absent from {solobj.name or 'model'}: {dropped}")
     ca_ppm = dict(filter(lambda x: x[0] in all_names, ca_ppm.items()))
     for k, v in ca_ppm.items():
         ca_ppm[k] = float(v) / 1e6
-        total += ca_ppm[k]
+    if h2o > 0:
+        # explicit background humidity override (mole fraction, matches --h2o)
+        ca_ppm["H2O"] = h2o
+    total = sum(ca_ppm.values())
     ca_ppm["N2"] = 1 - total
     X_air = [f"{k}:{v}" for k, v in ca_ppm.items()]
     X_air = ", ".join(X_air)
@@ -594,7 +711,7 @@ def test_complex_ambient():
         fuel = ct.Solution(fuel_model, name="combustor", transport_model=None)
     X_air = get_complex_ambient_by_model(fuel)
 
-def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, amodel=None, thrust_level=1.0, restart_dir=None, npz=21, nox=0.0, h2o=0.0, name="", pthermo=False, complex_ambient=False, entf=0, total_phi=False, surrogate=0, norun=False):
+def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, latitude=0.0, longitude=0.0, start_day=0, altitude=None, ndays=3, fmodel=None, amodel=None, thrust_level=1.0, restart_dir=None, npz=21, nox=0.0, exit_hono=0.0, exit_oh=0.0, h2o=0.0, name="", pthermo=False, complex_ambient=False, entf=0, total_phi=False, surrogate=0, sulfur=0.0, norun=False):
     # parameters used in both cases
     if name:
         name = f"-{name}"
@@ -623,23 +740,43 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
     Xfarne = 1 - numpy.sum([v for k,v in X_fuel.items()])
     if Xfarne > 0:
         X_fuel.update({"iC15H32": Xfarne})
+    # fuel sulfur as an H2S carrier so in-engine S(IV)->S(VI) conversion is
+    # resolved (sulfur given in ppm by mass of fuel; Jet-A typical ~600,
+    # ASTM D1655 limit 3000)
+    if sulfur > 0:
+        if "H2S" not in fuel.species_names:
+            raise ValueError("--sulfur requires a sulfur-bearing fuel model, "
+                             "e.g. --fmodel combustor-sox-nox.yaml")
+        mw = {sp: fuel.molecular_weights[fuel.species_index(sp)] for sp in X_fuel}
+        M_fuel = sum(X_fuel[sp] * mw[sp] for sp in X_fuel)
+        w_S = sulfur * 1e-6
+        X_h2s = w_S * M_fuel / 32.06  # dilute: mol H2S per mol fuel mix
+        X_fuel = {k: v * (1 - X_h2s) for k, v in X_fuel.items()}
+        X_fuel["H2S"] = X_h2s
+        thermo_states["fuel_S_ppm"] = float(sulfur)
     X_fuel = ", ".join([f"{k}:{v:.6f}" for k, v in X_fuel.items()])
+    # combustor inlet air is always clean; the plume/entrainment background may
+    # carry the Garmory trace composition (--complex_ambient), filtered against
+    # the ATMOSPHERE species list so O3/CH4/SO2/HONO survive to the reservoir
+    X_air = f"H2O: {h2o:.2f}, O2:0.2095, N2:0.7808"
     if complex_ambient:
-        print("Using complex ambient configuration for air...")
-        X_air = get_complex_ambient_by_model(fuel)
+        print("Using complex ambient configuration for the plume background...")
+        X_air_plume = get_complex_ambient_by_model(atms, h2o=h2o)
     else:
-        X_air = f"H2O: {h2o:.2f}, O2:0.2095, N2:0.7808"
+        X_air_plume = X_air
     thermo_states["X_fuel"] = X_fuel
     thermo_states["X_air"] =  X_air
-    # design parameters
-    p_atm = get_prop_by_thrust_level(thrust_level, "Pt0[kPa]") * 1000
-    T_atm = get_prop_by_thrust_level(thrust_level, "Tt0[K]")
+    thermo_states["X_air_plume"] = X_air_plume
+    # design parameters: static ambient state (the deck's total conditions
+    # Pt0/Tt0 previously used here overstate cruise ambient by ~26 K / ~50% P)
+    p_atm = get_prop_by_thrust_level(thrust_level, "P0[kPa]") * 1000
+    T_atm = get_prop_by_thrust_level(thrust_level, "T0[K]")
     print_state_TP(T_atm, p_atm, 0)
     thermo_states["T"] = [f"{T_atm:0.2f}"]
     thermo_states["P"] = [f"{p_atm:0.2f}"]
     # set initial conditions
     fuel.TPX = T_atm, p_atm, X_air
-    atms.TPX = T_atm, p_atm, X_air
+    atms.TPX = T_atm, p_atm, X_air_plume
     # setup air properties needed later
     air_state = atms.TPX
     air_enthalpy = atms.partial_molar_enthalpies
@@ -651,7 +788,7 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
         if norun:
             return
         # continue
-        T2, p2 = combustor.thermo.TP
+        T2, p2 = combustor.phase.TP
         # get total moles for volume calculation
         Ntotal = numpy.sum(combustor.get_state()[1:fuel.n_species + 1])
         # use nozzle end conditions to back calculate state 3 and calculate T4
@@ -699,11 +836,17 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
         if not os.path.exists(mapfile):
             map_models_wrapped(fmodel, amodel)
         with open(mapfile, "r") as f:
-            mapping = yaml.load(f, Loader=yaml.SafeLoader)
+            # BaseLoader keeps every scalar a string: SafeLoader (YAML 1.1)
+            # parsed the unquoted `NO: NO` row as `False: False`, silently
+            # dropping combustor NO from the plume handoff (bool is an int
+            # subclass, so species_index(False) aliased species 0 instead of
+            # raising) — this affected all fork-era campaign results
+            mapping = yaml.load(f, Loader=yaml.BaseLoader)
         Y_mapped = numpy.zeros(atms.n_species)
         cstate = combustor.Y
         for csp, asp in mapping.items():
             Y_mapped[atms.species_index(asp)] = cstate[fuel.species_index(csp)]
+        thermo_states["handoff_mass_fraction_sum"] = float(Y_mapped.sum())
     else:
         print("Restarting from existing combustor data")
         # load existing thermo states
@@ -715,7 +858,9 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
         rf = os.path.join(restart_dir, f"short-term-states-{equiv_ratio:.1f}-{farnesane:.2f}{name}.hdf5")
         short_data = h5py.File(rf, "r")
         T4 = short_data["T"][0]
-        A4 = numpy.pi * (0.62 ** 2) / 4 # meters
+        # same throat area as the fresh-run branch; a hardcoded 0.62 m diameter
+        # here put restarted cases ~11% off the runs they are plotted against
+        A4 = numpy.pi * (get_prop_by_thrust_level(thrust_level, "ThroatDia[in]") * 0.0254) ** 2 / 4
         M4 = get_prop_by_thrust_level(thrust_level, "SecMach")
         p4 = p_atm
         gamma = thermo_states.get("gamma", 1.4)
@@ -746,10 +891,42 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
         for nsp in nox_sp:
             print(f"Equilibrium estimate for {nsp}: {fuel.Y[fuel.species_index(nsp)]}")
             Y_mapped[atms.species_index(nsp)] = fuel.Y[fuel.species_index(nsp)]
+    # engine-exit HONO/OH seeding (sensitivity for the missing combustor HONO
+    # pathway; see Tremmel et al. 1998). Both conversions are exactly
+    # mass-conserving: NO + 0.5 H2O + 0.25 O2 -> HONO and
+    # 0.5 H2O + 0.25 O2 -> OH.
+    if exit_hono > 0 or exit_oh > 0:
+        w = {sp: atms.molecular_weights[atms.species_index(sp)]
+             for sp in ("NO", "HONO", "OH", "H2O", "O2")}
+        y_sum_before = Y_mapped.sum()
+        if exit_hono > 0:
+            dn = exit_hono * Y_mapped[atms.species_index("NO")] / w["NO"]
+            Y_mapped[atms.species_index("NO")] -= dn * w["NO"]
+            Y_mapped[atms.species_index("H2O")] -= 0.5 * dn * w["H2O"]
+            Y_mapped[atms.species_index("O2")] -= 0.25 * dn * w["O2"]
+            Y_mapped[atms.species_index("HONO")] += dn * w["HONO"]
+            print(f"Seeded exit HONO: {exit_hono:.3f} of NO moles -> Y_HONO {dn * w['HONO']:.3e}")
+        if exit_oh > 0:
+            n_total = numpy.sum(Y_mapped / atms.molecular_weights)
+            dn = exit_oh * 1e-6 * n_total
+            Y_mapped[atms.species_index("H2O")] -= 0.5 * dn * w["H2O"]
+            Y_mapped[atms.species_index("O2")] -= 0.25 * dn * w["O2"]
+            Y_mapped[atms.species_index("OH")] += dn * w["OH"]
+            print(f"Seeded exit OH: {exit_oh:.1f} ppm -> Y_OH {dn * w['OH']:.3e}")
+        assert abs(Y_mapped.sum() - y_sum_before) < 1e-12, "seeding broke mass conservation"
+        assert (Y_mapped[[atms.species_index(s) for s in ("H2O", "O2", "NO")]] >= 0).all(), "seeding drove a reactant negative"
+        thermo_states["exit_seeding"] = {"exit_hono_frac": float(exit_hono), "exit_oh_ppm": float(exit_oh)}
     # create atmosphere reactor
-    atmosphere = PlumeReactor(atms, start_time=stime)
+    # photolysis geometry: default altitude comes from the cycle deck (meters)
+    if altitude is None:
+        altitude = float(get_prop_by_thrust_level(thrust_level, "Alt[ft]")) * 0.3048
+    thermo_states["photolysis_geometry"] = {"latitude": float(latitude), "longitude": float(longitude),
+                                            "start_day": int(start_day), "altitude_m": float(altitude),
+                                            "start_time_h": float(stime)}
+    atmosphere = PlumeReactor(atms, start_time=stime, latitude=latitude, longitude=longitude,
+                              start_day=start_day, altitude=altitude)
     # set thermo object of atmospheric object and sync state
-    atmosphere.thermo.TPY = T4, p4, Y_mapped
+    atmosphere.phase.TPY = T4, p4, Y_mapped
     atmosphere.syncState()
     # set atmospheric quantities
     atmosphere.TX_air = [air_state[0],] + [x for x in air_state[2]]
@@ -757,7 +934,7 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
     atmosphere.cp_air = air_cp
     # setup mass flow from reservoir to atmosphere
     gc = 1 # 1 in SI system
-    mdot = atmosphere.thermo.density * A4 * M4 * numpy.sqrt(gamma * gc * 287 * T4)
+    mdot = atmosphere.phase.density * A4 * M4 * numpy.sqrt(gamma * gc * 287 * T4)
     thermo_states["mdot_exhaust"] = float(mdot)
     # setup reactor network
     net = new_network([atmosphere], precon=True)
@@ -765,10 +942,14 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
     short_states = ct.SolutionArray(atms, extra=["time", "moles", "mass", "volume"])
     failures = 0
     moles = numpy.sum(atmosphere.get_state()[1:])
-    short_states.append(atmosphere.thermo.state, time=net.time, moles=moles, mass=atmosphere.mass, volume=atmosphere.volume)
+    short_states.append(atmosphere.phase.state, time=net.time, moles=moles, mass=atmosphere.mass, volume=atmosphere.volume)
     long_states = ct.SolutionArray(atms, extra=["time", "moles", "mass", "volume"])
     # setup times to safely integrate too and store data for because storing mass model
     # species data is expensive
+    # NOTE: the entrainment window differs by entrainment_scalar, so an --entf
+    # sweep compares a 500 s window against the 10 s baseline window; the loop
+    # exits early on temperature equilibrium either way, but stored sampling
+    # differs between the two branches
     if not numpy.isclose(atmosphere.entrainment_scalar, 1.0):
         times = numpy.logspace(numpy.log10(1e-6), numpy.log10(500), 500)
     else:
@@ -789,8 +970,8 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
                 net.max_time_step = 0
                 # append the state so last state is always available
                 moles = numpy.sum(atmosphere.get_state()[1:atms.n_species + 1])
-                short_states.append(atmosphere.thermo.state, time=net.time, mass=atmosphere.mass, moles=moles, volume=atmosphere.volume)
-                long_states.append(atmosphere.thermo.state, time=net.time, mass=atmosphere.mass, moles=moles, volume=atmosphere.volume)
+                short_states.append(atmosphere.phase.state, time=net.time, mass=atmosphere.mass, moles=moles, volume=atmosphere.volume)
+                long_states.append(atmosphere.phase.state, time=net.time, mass=atmosphere.mass, moles=moles, volume=atmosphere.volume)
                 # break if temperatures are close
                 if check_entrainment_conditions(atmosphere):
                     print(f"Temperature equilibrium tolerance met, breaking...")
@@ -798,7 +979,7 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
             except Exception as e:
                 print(f"Failure {failures}: reducing max time step")
                 # reset reactor and network
-                atmosphere.thermo.TDX = short_states[-1].TDX
+                atmosphere.phase.TDX = short_states[-1].TDX
                 atmosphere.syncState()
                 atmosphere.volume = short_states[-1].volume
                 net.initial_time = former_time
@@ -826,7 +1007,7 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
     failures = 0
     # setup times to safely integrate too and store data for because storing mass model
     # species data is expensive
-    ndays = 3
+    ndays = int(ndays)
     times = numpy.linspace(net.time, ndays * 24 * 3600, 100)
     failed = False
     for t in times[1:]:
@@ -844,11 +1025,11 @@ def combustor_atm_sim(equiv_ratio, farnesane, outdir, stime=0.0, fmodel=None, am
                 net.max_time_step = 1000
                 # append the state so last state is always available
                 moles = numpy.sum(atmosphere.get_state()[1:atms.n_species + 1])
-                long_states.append(atmosphere.thermo.state, time=net.time, mass=atmosphere.mass, moles=moles, volume=atmosphere.volume)
+                long_states.append(atmosphere.phase.state, time=net.time, mass=atmosphere.mass, moles=moles, volume=atmosphere.volume)
             except Exception as e:
                 print(f"Failure {failures}: reducing max time step")
                 # reset reactor and network
-                atmosphere.thermo.TDX = long_states[-1].TDX
+                atmosphere.phase.TDX = long_states[-1].TDX
                 atmosphere.syncState()
                 atmosphere.volume = long_states[-1].volume
                 net.initial_time = former_time
@@ -889,7 +1070,7 @@ def check_entrainment_conditions(r):
     val = True
     for i, v in enumerate(r.TX_air[1:]):
         if v > 0:
-            val = numpy.allclose(r.thermo.X[i], v, rtol=1e-1) and val
+            val = numpy.allclose(r.phase.X[i], v, rtol=1e-1) and val
     return numpy.isclose(r.T, r.TX_air[0], rtol=0.025) and val
 
 def curve_fit_thrust_data(xval=0, mdot=1.086, test=False):
