@@ -170,3 +170,11 @@ study/postprocess/*
 !study/calibration/
 study/calibration/*
 !study/calibration/*.py
+
+# written by the aws/ campaign kit
+/logs/
+/results-*.zip
+/PROVENANCE.txt
+/MANIFEST.txt
+/uncommitted.patch
+/aws/reference-mac/
