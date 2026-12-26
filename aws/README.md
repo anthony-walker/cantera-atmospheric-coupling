@@ -19,8 +19,8 @@ Runs all 67 cases, one per core. `AC_WORKERS` overrides how many run at once.
 
 `zip`, and a conda environment named `cantera` holding `numpy scipy "pandas<3" h5py scikit-learn matplotlib click sympy rdkit pubchempy pyyaml
 ruamel.yaml requests threadpoolctl`
-and Cantera built from commit `de1bdc9e4` (branch `adapt-fix` of `anthony-walker/cantera`;
-upstream does not contain it). Build it with its bundled Eigen and SUNDIALS and with
+and Cantera 4.0 built from any branch with the ILUT fill-factor fix (e.g. `adapt-fix`
+of `anthony-walker/cantera`; `start.sh` tests for it). Build it with its bundled Eigen and SUNDIALS and with
 OpenBLAS: `scons build system_eigen=n system_sundials=n blas_lapack_libs=openblas
 blas_lapack_dir=$CONDA_PREFIX/lib boost_inc_dir=$CONDA_PREFIX/include hdf_support=y`.
 This repo does not need installing. `start.sh` checks all of this before running.
