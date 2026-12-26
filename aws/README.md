@@ -1,10 +1,9 @@
 # AWS campaign: engine-to-plume cases
 
-Instance: `m8a.4xlarge` (16 cores, 64 GiB), 60 GB disk. Ubuntu 24.04 x86_64, On-Demand, shutdown behaviour **Stop**.
+Instance: `m8a.4xlarge` (16 cores, 64 GiB), 60 GB disk. On-Demand, from the AMI below, shutdown behaviour **Stop**.
 
 ```bash
 git clone --depth 1 https://github.com/anthony-walker/cantera-atmospheric-coupling.git && cd cantera-atmospheric-coupling
-bash aws/setup_env.sh          # once; builds Cantera in ~/cantera, reusing a clone if present
 bash aws/start.sh smoke        # must pass before the full run
 bash aws/start.sh --shutdown   # full run in the background, powers off at the end
 bash aws/status.sh             # progress; full log in logs/campaign.log
@@ -15,3 +14,13 @@ in `results-atmos.zip`; `bash aws/collect.sh` makes a partial one at any time.
 Copy it off, then terminate the instance.
 
 Runs all 67 cases, one per core. `AC_WORKERS` overrides how many run at once.
+
+## AMI
+
+`zip`, and a conda environment named `cantera` holding `numpy scipy "pandas<3" h5py scikit-learn matplotlib click sympy rdkit pubchempy pyyaml
+ruamel.yaml requests threadpoolctl`
+and Cantera built from commit `de1bdc9e4` (branch `adapt-fix` of `anthony-walker/cantera`;
+upstream does not contain it). Build it with its bundled Eigen and SUNDIALS and with
+OpenBLAS: `scons build system_eigen=n system_sundials=n blas_lapack_libs=openblas
+blas_lapack_dir=$CONDA_PREFIX/lib boost_inc_dir=$CONDA_PREFIX/include hdf_support=y`.
+This repo does not need installing. `start.sh` checks all of this before running.

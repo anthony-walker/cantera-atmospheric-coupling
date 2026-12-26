@@ -24,7 +24,11 @@ STUDY = os.path.join(REPO, "study")
 LOGS = os.path.join(ROOT, "logs", "atmos")
 sys.path.insert(0, STUDY)
 FMODEL = os.path.join(REPO, "cac", "data", "combustor-sox-nox.yaml")
-BIN = os.path.dirname(sys.executable)
+
+
+def tool(module, func):
+    """Command for one of the package's entry points, run from this checkout."""
+    return [sys.executable, "-c", f"from cac.{module} import {func} as f; f()"]
 
 Case = collections.namedtuple("Case", "group label args outdir stem needs")
 
@@ -83,7 +87,7 @@ def run_case(c):
     os.makedirs(os.path.join(STUDY, c.outdir), exist_ok=True)
     t0 = time.time()
     with open(os.path.join(LOGS, c.label + ".log"), "w") as f:
-        rc = subprocess.run([os.path.join(BIN, "combustor")] + c.args, cwd=STUDY,
+        rc = subprocess.run(tool("combustor", "run_combustor_atm_sim") + c.args, cwd=STUDY,
                             stdout=f, stderr=subprocess.STDOUT).returncode
     why = f"exit code {rc}" if rc else problem(c)
     if why is None:
@@ -102,14 +106,16 @@ def verify(n):
     """Validation figures for the appendix: engine data, box model, MCM."""
     env = dict(os.environ, CAC_VERIFY_WORKERS=str(n))
     bad = 0
-    for name, extra in (("verify_combustor", ["--regenerate", "--fmodel", FMODEL]),
-                        ("verify_box_model", []), ("verify_atmosphere", [])):
+    for name, func, extra in (
+            ("verify_combustor", "combustor_verification", ["--regenerate", "--fmodel", FMODEL]),
+            ("verify_box_model", "mixing_box_model_verification", []),
+            ("verify_atmosphere", "mcm_verification", [])):
         done = os.path.join(LOGS, name + ".done")
         if os.path.exists(done):
             continue
         t0 = time.time()
         with open(os.path.join(LOGS, name + ".log"), "w") as f:
-            rc = subprocess.run([os.path.join(BIN, name)] + extra, cwd=STUDY, env=env,
+            rc = subprocess.run(tool("verification", func) + extra, cwd=STUDY, env=env,
                                 stdout=f, stderr=subprocess.STDOUT).returncode
         # the combustor check swallows a failed thrust level, so read its log
         failed = rc or "Failed for Thrust-level" in open(f.name).read()
