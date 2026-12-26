@@ -28,7 +28,6 @@ for c in 0.3-0.50-s0 0.3-0.10-s600 0.3-0.10-s3000; do
 done > out/tier2_matched_local.txt || PROBLEMS=$((PROBLEMS+1))
 python exit_seeding_compare.py > out/exit_seeding_compare.txt || PROBLEMS=$((PROBLEMS+1))
 cd "$SC_ROOT"
-if [ -d aws/reference-mac ]; then python aws/compare_reference.py 2>&1 | tee logs/compare-with-mac.txt; fi
 rm -f results-atmos.zip
 zip -qr results-atmos.zip MANIFEST.txt PROVENANCE.txt uncommitted.patch logs cac/data/verification \
     study/postprocess/out study/tier1 study/tier2 study/lto study/lto-surro study/sens-exit

@@ -1,34 +1,17 @@
 # AWS campaign: engine-to-plume cases
 
-Instance: `m8a.4xlarge` (16 cores, 64 GiB), 60 GB gp3 disk. The 67 cases are
-independent apart from restarts, so many run at once (`AC_WORKERS` overrides how many).
-
-## Run it
-
-On a fresh Ubuntu 24.04 x86_64 instance, from the top folder of this repo:
+Instance: `m8a.4xlarge` (16 cores, 64 GiB), 60 GB disk. Ubuntu 24.04 x86_64, On-Demand, shutdown behaviour **Stop**.
 
 ```bash
-bash aws/setup_env.sh
-```
-```bash
-bash aws/start.sh smoke
-```
-```bash
-bash aws/start.sh --shutdown
+git clone --depth 1 https://github.com/anthony-walker/cantera-atmospheric-coupling.git && cd cantera-atmospheric-coupling
+bash aws/setup_env.sh          # once; builds Cantera in ~/cantera, reusing a clone if present
+bash aws/start.sh smoke        # must pass before the full run
+bash aws/start.sh --shutdown   # full run in the background, powers off at the end
+bash aws/status.sh             # progress; full log in logs/campaign.log
 ```
 
-Setup builds Cantera in `~/cantera`. If a clone is already there it is reused: the
-pinned solver commit is fetched from the `adapt-fix` branch of
-`anthony-walker/cantera`, because upstream Cantera does not contain it, and checked
-out. For a clone elsewhere: `SC_BUILD_DIR=/path/to/cantera bash aws/setup_env.sh`.
+Run `start.sh` again after an interruption or a `git pull` to resume. Results end up
+in `results-atmos.zip`; `bash aws/collect.sh` makes a partial one at any time.
+Copy it off, then terminate the instance.
 
-Start the full run only once the smoke test passes. `--shutdown` powers the
-instance off at the end; set its shutdown behaviour to **Stop** so the disk survives.
-
-`bash aws/status.sh` shows progress and `logs/campaign.log` is the running log.
-Running `start.sh` again after a reboot or failure resumes finished work.
-Results are packed into `results-atmos.zip` at the end, or any time with
-`bash aws/collect.sh`.
-
-`python aws/run.py plan` lists every case. If earlier summary tables are placed in
-`aws/reference-mac/`, `logs/compare-with-mac.txt` reports how far each one moved.
+Runs all 67 cases, one per core. `AC_WORKERS` overrides how many run at once.
