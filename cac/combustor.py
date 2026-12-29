@@ -237,9 +237,9 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     n_pz += 1 if n_pz % 2 == 0  else 0 # ensure always odd
     # PZ constants recalibrated 2026-12-28 jointly against the ICAO EDB EIs, with
     # NOx counted as NO2, and the Brink Fig. 4-8 profiles
-    # (study/calibration/results.yaml, tag F-v65-t45)
+    # (study/calibration/level_results.jsonl, tag U-v80-t45)
     mixing_param = kwargs.get("mixing_param", 0.45) # phi-distribution width
-    volume = kwargs.get("volume", 0.0065) # m^3 total PZ volume
+    volume = kwargs.get("volume", 0.008) # m^3 total PZ volume
     mdot_fuel, mdot_air, mdot_fuel_takeoff, mdot_air_takeoff = get_mass_flow_thrust_data(thrust_level)
     # initial pressure and temperature
     P_i = get_prop_by_thrust_level(thrust_level, "Pt3[kPa]") * 1000
@@ -264,7 +264,7 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     # 0.15 from the 2026-12-28 recalibration against the PRODUCTION fuel
     # mechanism (combustor-sox-nox); the constants do not transfer between fuel
     # mechanisms, and the campaign -- not the polimi verification fuel -- is what
-    # the results report. Tag F-v65-t45 in study/calibration/results.yaml.
+    # the results report. Tag U-v80-t45 in study/calibration/level_results.jsonl.
     # The earlier 0.26 was fitted to NO + NO2 by mass, which reads 1.5x low.
     A_sz = kwargs.pop("A_sz", 0.15) # meters squared
     L_sz = kwargs.get("L_sz", 0.075) # m
@@ -339,10 +339,8 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     equiv_min = kwargs.get("equiv_min", 0.42)
     equiv_max = kwargs.get("equiv_max", 4.5)
     sigma = mixing_param * equiv_mean
-    # the distribution spans +/-2 sigma about its centre, each side clipped
+    # the distribution spans +/-2 sigma about the mean, each side clipped
     # independently to [equiv_min, equiv_max].
-    # clipping one side shifts the mean, so the centre is solved for such that the
-    # discretized zones carry exactly the deck fuel flow
     phi_fuel = lambda phi: phi * FARst / (1 + phi * FARst) # fuel mass fraction
     def zone_distribution(center):
         lo = max(equiv_min, center - 2 * sigma)
@@ -350,18 +348,30 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
         p = numpy.linspace(lo, hi, n_pz)
         w = numpy.exp(-(p - center) ** 2 / (2 * sigma ** 2))
         return p, w / numpy.sum(w)
+    # Clipping the lean tail leaves the burning zones richer than the mean, so on
+    # their own they would carry more fuel than the deck supplies. The clipped
+    # parcels are air the fuel has not reached: that air bypasses the flame zones
+    # and rejoins the burned gas before the secondary zone, in the amount that
+    # makes the zones carry exactly the deck fuel flow.
+    fuel_ratio = lambda p, w: phi_fuel(equiv_mean) / numpy.sum(w * phi_fuel(p))
     if n_pz > 1:
-        def fuel_error(center):
-            p, w = zone_distribution(center)
-            return numpy.sum(w * phi_fuel(p)) - phi_fuel(equiv_mean)
-        center = brentq(fuel_error, equiv_min - 1.9 * sigma, equiv_max, xtol=1e-12)
-        phis, mass_flow_fractions = zone_distribution(center)
+        center = equiv_mean
+        phis, weights = zone_distribution(center)
+        if fuel_ratio(phis, weights) > 1:
+            # little or no clipping: a slight fuel deficit, removed by a small shift
+            center = brentq(lambda c: fuel_ratio(*zone_distribution(c)) - 1,
+                            equiv_mean, equiv_mean + sigma, xtol=1e-12)
+            phis, weights = zone_distribution(center)
         coeff = 0.5 * (phis[-1] - phis[0]) / sigma
-        thermo_states["phi_center"] = float(center)
     else:
-        phis, mass_flow_fractions, coeff = numpy.array([equiv_mean]), numpy.ones(1), 0.0
+        center, phis, weights, coeff = equiv_mean, numpy.array([equiv_mean]), numpy.ones(1), 0.0
+    burning_fraction = min(1.0, fuel_ratio(phis, weights))
+    mass_flow_fractions = burning_fraction * weights
     mfs = mass_flow_fractions * mdot
-    assert numpy.isclose(numpy.sum(mfs), mdot)
+    mdot_unmixed = (1 - burning_fraction) * mdot
+    thermo_states["phi_center"] = float(center)
+    thermo_states["unmixed_air_fraction"] = float(1 - burning_fraction)
+    assert numpy.isclose(numpy.sum(mfs) + mdot_unmixed, mdot)
     # add to thermo states
     split_volumes = volume * mass_flow_fractions # split over zones
     # add all calculated parameters to output
@@ -531,6 +541,10 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
         mds += r.Y * mfs[i]
         enthalpy += r.phase.HP[0] * mfs[i]
         pressure = r.phase.HP[1]
+    # unmixed primary air rejoins here
+    fuel.TPX = T_i, P_i, X_air
+    mds += fuel.Y * mdot_unmixed
+    enthalpy += fuel.enthalpy_mass * mdot_unmixed
     mds = mds / mdot
     enthalpy /= mdot
     fuel.HPY = (enthalpy, pressure, mds)
