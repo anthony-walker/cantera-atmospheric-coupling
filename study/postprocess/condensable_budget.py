@@ -26,6 +26,7 @@ import numpy
 import yaml
 
 from contrail_diagnostics import schmidt_appleman, p_sat_ice
+from cac.constants import NO_AS_NO2
 from vbs_binning import log10_cstar
 
 M_H2O, M_S, M_SO2, M_SO3, M_HSO3 = 18.015, 32.06, 64.07, 80.06, 81.07
@@ -100,7 +101,7 @@ def analyse(case_dir, gas):
             ei = lambda s: Y0(s) * mout / mf * 1000
             row["EI_CO2"] = ei("CO2")
             row["EI_H2O"] = ei("H2O")
-            row["EI_NOx"] = ei("NO") + ei("NO2")
+            row["EI_NOx"] = ei("NO") * NO_AS_NO2 + ei("NO2")   # as NO2 (ICAO)
             row["EI_SO2"] = ei("SO2")
             mol = {s: Y0(s) / w for s, w in SULFATE.items()}
             tot = sum(mol.values())

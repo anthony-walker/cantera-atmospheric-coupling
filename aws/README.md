@@ -1,6 +1,6 @@
 # AWS campaign: engine-to-plume cases
 
-Instance: `m8a.4xlarge` (16 cores, 64 GiB), 60 GB disk. On-Demand, from the AMI below, shutdown behaviour **Stop**.
+Instance: `m8a.2xlarge` (8 cores, 32 GiB), 64 GB disk. On-Demand, from the AMI below, shutdown behaviour **Stop**.
 
 ```bash
 git clone --depth 1 https://github.com/anthony-walker/cantera-atmospheric-coupling.git && cd cantera-atmospheric-coupling

@@ -11,3 +11,6 @@ HATCHES = [
     '/', '\\', '-', 'x', '//', '|', '+', '\\', '*', 'o', 'O', '.', '-',
     '\\|', '//|', '-', 'v', '^', '<', '>', '1', '2', '3', '4'
 ]
+# mass of NO counted as NO2: ICAO Annex 16 Vol. II and its emissions databank
+# report NOx "as if the nitric oxide were in the form of nitrogen dioxide"
+NO_AS_NO2 = 46.0055 / 30.0061

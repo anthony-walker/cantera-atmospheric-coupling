@@ -9,12 +9,12 @@ import warnings
 import pandas as pd
 import cantera as ct
 import scipy.stats as stats
-from scipy.optimize import fsolve
+from scipy.optimize import brentq, fsolve
 from scipy.optimize import curve_fit
 from scipy.interpolate import interp1d
 import matplotlib.pyplot as plt
 from cac.merger import map_models_wrapped
-from cac.constants import DATA_DIR
+from cac.constants import DATA_DIR, NO_AS_NO2
 from cac.reactors import PlumeSolution, PlumeReactor, DilutionReactor
 
 PRECONDITIONED = True
@@ -235,10 +235,11 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     thermo_states = kwargs.get("thermo_states", {"T":[], "P":[]})
     n_pz = kwargs.get("n_pz", 21)
     n_pz += 1 if n_pz % 2 == 0  else 0 # ensure always odd
-    # PZ constants recalibrated 2026-08-16 against ICAO EDB EIs + Brink Fig. 4-8
-    # profiles jointly (study/calibration/results.yaml, tag FINAL-e42-t40-npz21)
-    mixing_param = kwargs.get("mixing_param", 0.40) # phi-distribution width
-    volume = kwargs.get("volume", 0.005) # m^3 total PZ volume (tau_res ~ 5 ms)
+    # PZ constants recalibrated 2026-12-28 jointly against the ICAO EDB EIs, with
+    # NOx counted as NO2, and the Brink Fig. 4-8 profiles
+    # (study/calibration/results.yaml, tag F-v65-t45)
+    mixing_param = kwargs.get("mixing_param", 0.45) # phi-distribution width
+    volume = kwargs.get("volume", 0.0065) # m^3 total PZ volume
     mdot_fuel, mdot_air, mdot_fuel_takeoff, mdot_air_takeoff = get_mass_flow_thrust_data(thrust_level)
     # initial pressure and temperature
     P_i = get_prop_by_thrust_level(thrust_level, "Pt3[kPa]") * 1000
@@ -260,11 +261,12 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     # cross-section shared by the two mixing streams (flow_area = A_sz/2 each);
     # the mixing lengths are Brink's calibrated values, which also match the
     # digitized Fig. 4-8 profile plateaus
-    # 0.26 from the 2026-08-17 recalibration against the PRODUCTION fuel
+    # 0.15 from the 2026-12-28 recalibration against the PRODUCTION fuel
     # mechanism (combustor-sox-nox); the constants do not transfer between fuel
     # mechanisms, and the campaign -- not the polimi verification fuel -- is what
-    # the results report. Tag PROD-FINAL-npz21 in study/calibration/results.yaml.
-    A_sz = kwargs.pop("A_sz", 0.26) # meters squared
+    # the results report. Tag F-v65-t45 in study/calibration/results.yaml.
+    # The earlier 0.26 was fitted to NO + NO2 by mass, which reads 1.5x low.
+    A_sz = kwargs.pop("A_sz", 0.15) # meters squared
     L_sz = kwargs.get("L_sz", 0.075) # m
     f_sm = kwargs.get("f_sm", 0.5) # fraction of mass flow in slow mixing
     f_fm = 1 - f_sm
@@ -337,31 +339,27 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     equiv_min = kwargs.get("equiv_min", 0.42)
     equiv_max = kwargs.get("equiv_max", 4.5)
     sigma = mixing_param * equiv_mean
-    # the distribution spans +/-2 sigma, clipped to [equiv_min, equiv_max].
-    # "symmetric" takes the tighter of the two margins for both sides, so a
-    # lean-limit clip also amputates the rich tail (where most NOx forms);
-    # "asymmetric" clips each side independently.
-    phi_bounds = kwargs.get("phi_bounds", "asymmetric")
-    if phi_bounds == "asymmetric":
-        phi_lo = max(equiv_min, equiv_mean - 2 * sigma)
-        phi_hi = min(equiv_max, equiv_mean + 2 * sigma)
-        # reported span in sigma units, averaged over the two (now unequal) sides
-        coeff = 0.5 * ((equiv_mean - phi_lo) + (phi_hi - equiv_mean)) / sigma
-    else:
-        coeff = min([abs(equiv_mean - equiv_min) / sigma, abs(equiv_max - equiv_mean) / sigma, 2])
-        phi_lo, phi_hi = equiv_mean - coeff * sigma, equiv_mean + coeff * sigma
+    # the distribution spans +/-2 sigma about its centre, each side clipped
+    # independently to [equiv_min, equiv_max].
+    # clipping one side shifts the mean, so the centre is solved for such that the
+    # discretized zones carry exactly the deck fuel flow
+    phi_fuel = lambda phi: phi * FARst / (1 + phi * FARst) # fuel mass fraction
+    def zone_distribution(center):
+        lo = max(equiv_min, center - 2 * sigma)
+        hi = min(equiv_max, center + 2 * sigma)
+        p = numpy.linspace(lo, hi, n_pz)
+        w = numpy.exp(-(p - center) ** 2 / (2 * sigma ** 2))
+        return p, w / numpy.sum(w)
     if n_pz > 1:
-        phis = numpy.linspace(phi_lo, phi_hi, n_pz)
+        def fuel_error(center):
+            p, w = zone_distribution(center)
+            return numpy.sum(w * phi_fuel(p)) - phi_fuel(equiv_mean)
+        center = brentq(fuel_error, equiv_min - 1.9 * sigma, equiv_max, xtol=1e-12)
+        phis, mass_flow_fractions = zone_distribution(center)
+        coeff = 0.5 * (phis[-1] - phis[0]) / sigma
+        thermo_states["phi_center"] = float(center)
     else:
-        phis = numpy.array([equiv_mean])
-    # calculate mass flows
-    mass_flow_fractions = (1 / (sigma * numpy.sqrt(2*numpy.pi))) * numpy.exp(- (phis - equiv_mean) ** 2 / (2 * sigma ** 2 ))
-    if len(phis) > 1:
-        mass_flow_fractions *= (phis[1] - phis[0])
-    else:
-        mass_flow_fractions *= phis[0]
-    # scale mass flow fractions to equal all of mdot
-    mass_flow_fractions *= 1 / numpy.sum(mass_flow_fractions)
+        phis, mass_flow_fractions, coeff = numpy.array([equiv_mean]), numpy.ones(1), 0.0
     mfs = mass_flow_fractions * mdot
     assert numpy.isclose(numpy.sum(mfs), mdot)
     # add to thermo states
@@ -519,7 +517,8 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     if "NO" and "NO2" in fuel.species_names:
         ei_nox = []
         for i, r in enumerate(reactors):
-            cei = find_EI(r, i, "NO")
+            # NOx is reported as NO2 (ICAO Annex 16 Vol. II), so NO is weighted up
+            cei = find_EI(r, i, "NO") * NO_AS_NO2
             cei += find_EI(r, i, "NO2")
             ei_nox.append(float(cei))
         thermo_states["EI_NOx_pz"] = ei_nox

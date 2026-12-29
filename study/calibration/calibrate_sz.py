@@ -29,7 +29,7 @@ import pandas as pd
 import yaml
 
 import h5py
-from cac.constants import DATA_DIR
+from cac.constants import DATA_DIR, NO_AS_NO2
 from cac.combustor import (get_interpolated_property, get_prop_by_thrust_level,
                            multizone_combustor)
 from cac.verification import combustor_design_params, nrmse_percent
@@ -72,7 +72,7 @@ PROFILE_XMIN = {0.07: 15.0}
 # knobs multizone_combustor accepts for calibration; anything else is a typo
 ALLOWED_OVERRIDES = {"sz_phi_ratio", "mixing_param", "volume", "FARst", "equiv_sz",
                      "L_sz", "f_sm", "l_sa_sm", "l_sa_fm", "l_das", "l_dae", "A_sz",
-                     "equiv_min", "equiv_max", "phi_bounds"}
+                     "equiv_min", "equiv_max"}
 
 
 def edb_data():
@@ -120,10 +120,11 @@ def run_level(job):
         return {"tag": tag, "tl": tl, "failed": True}
     phase = combustor.phase
     ei = {}
-    for name, species in (("EI_NOx", ("NO", "NO2")), ("EI_CO", ("CO",))):
-        mass_frac = sum(phase.Y[phase.species_index(s)] for s in species)
+    # NOx as NO2, the ICAO databank convention; records without nox_basis predate this
+    for name, species in (("EI_NOx", {"NO": NO_AS_NO2, "NO2": 1}), ("EI_CO", {"CO": 1})):
+        mass_frac = sum(phase.Y[phase.species_index(s)] * w for s, w in species.items())
         ei[name] = float(mass_frac * ts["mdot_out"] * 1000 / ts["mdot_fuel"])
-    out = {"tag": tag, "tl": tl, "failed": False, "T_exit": float(phase.T),
+    out = {"tag": tag, "tl": tl, "failed": False, "T_exit": float(phase.T), "nox_basis": "NO2",
            "budget_err": ts.get("mdot_budget_err"), **ei}
     if mixing:
         (zfv, Tfv), (zsv, Tsv) = load_profile_source(PROFILE_LEVELS[tl])
@@ -278,7 +279,7 @@ def main():
     for tag, overrides in evals:
         mine = [r for r in level_results if r["tag"] == tag]
         failed = [r["tl"] for r in mine if r["failed"]]
-        record = {"tag": tag, "n_pz": opts.npz, "overrides": overrides,
+        record = {"tag": tag, "n_pz": opts.npz, "overrides": overrides, "nox_basis": "NO2",
                   "failed_levels": failed}
         edb = sorted((r for r in mine if not r["failed"] and r["tl"] in set(edb_levels)),
                      key=lambda r: r["tl"])

@@ -19,6 +19,9 @@ def main():
             m = [r for r in rows if r["thrust"] == th and abs(r["fp"] - fp) < 1e-9]
             if m: xs.append(i); ys.append(m[0]["ei"])
         a1.plot(xs, ys, mk, label=f"{fp*100:.0f}% SAF")
+    noise = max(r["ei"] for r in rows if r["thrust"] != "idle")
+    a1.axhspan(min(r["ei"] for r in rows) / 3, noise * 1.5, color="0.88", zorder=0,
+               label="numerical noise")
     a1.set_xticks(range(len(ORDER))); a1.set_xticklabels(ORDER)
     a1.set_yscale("log"); a1.set_ylabel(r"EI(SOA-class) [g kg$^{-1}$]")
     a1.set_xlabel("LTO thrust setting"); a1.grid(alpha=0.3); a1.legend(fontsize=8)

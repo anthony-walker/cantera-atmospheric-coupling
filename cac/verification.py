@@ -14,7 +14,7 @@ from scipy.optimize import fsolve
 from matplotlib.lines import Line2D
 from scipy.interpolate import interp1d
 from sklearn.metrics import root_mean_squared_error
-from cac.constants import DATA_DIR, COLORS
+from cac.constants import DATA_DIR, COLORS, NO_AS_NO2
 from cac.combustor import multizone_combustor, get_prop_by_thrust_level, get_interpolated_property
 from cac.combustor import curve_fit_thrust_data, reformat_hdf5
 from cac.reactors import PlumeSolution, PlumeReactor
@@ -267,7 +267,7 @@ def generate_ei_chart(EI, fuel, cbs, icao=True):
         thrust_levels = numpy.array(hf["thermo"]["data"]["TL"])
         # compute EI
         if EI == "NOx":
-            mass_ei = (Y_data[:, fuel.species_index("NO")] + Y_data[:, fuel.species_index("NO2")]) * exhaust_data * 1000
+            mass_ei = (Y_data[:, fuel.species_index("NO")] * NO_AS_NO2 + Y_data[:, fuel.species_index("NO2")]) * exhaust_data * 1000
             ei_ratio = mass_ei / fuel_data
         else:
             mass_ei = (Y_data[:, fuel.species_index(EI)]) * exhaust_data * 1000
