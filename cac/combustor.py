@@ -422,13 +422,14 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
     integration_success = []
     extinguished = []   # PZ reactors held at the unburned inlet state
     tres_pz = []
-    for i in range(n_pz):
+    def pz_reactor(i):
+        """Burning reactor for zone i with its flows, and its residence time."""
         # reset fuel object
         fuel.TP = T_i, P_i
         fuel.set_equivalence_ratio(phis[i], X_fuel, X_air, basis="mole")
         # residence time from the inlet mixture density, tau = rho V / mdot
         # (Brink Eq. 3.6 as printed inverts this; cf. his Eq. 3.47)
-        rho_inlet = fuel.density
+        tres = fuel.density * split_volumes[i] / mfs[i]
         # create reservoirs
         inlet = ct.Reservoir(fuel)
         outlet = ct.Reservoir(fuel)
@@ -436,13 +437,22 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             fuel.equilibrate("HP")
-        reactors.append(ct.IdealGasConstPressureMoleReactor(fuel))
-        reactors[i].volume = split_volumes[i]
-        tres = rho_inlet * split_volumes[i] / mfs[i]
-        tres_pz.append(tres)
+        reactor = ct.IdealGasConstPressureMoleReactor(fuel)
+        reactor.volume = split_volumes[i]
         # connect
-        mfc = ct.MassFlowController(inlet, reactors[i], mdot=lambda t, m=mfs[i]: m)
-        ct.PressureController(reactors[i], outlet, primary=mfc)
+        ct.MassFlowController(inlet, reactor, mdot=lambda t, m=mfs[i]: m)
+        # the outflow matches the inflow exactly. A PressureController would add
+        # K * (P_reactor - P_outlet), and this reactor holds its pressure fixed, so
+        # the rounding error in that difference (~1e-5 Pa) never decays: it drains
+        # or fills the reactor over the run, shifting its residence time and, in
+        # the worst case, emptying it until the flame blows out
+        ct.MassFlowController(reactor, outlet, mdot=lambda t, m=mfs[i]: m)
+        return reactor, tres
+
+    for i in range(n_pz):
+        reactor, tres = pz_reactor(i)
+        reactors.append(reactor)
+        tres_pz.append(tres)
         # create a network and integrate the reactor to residence time
         # it is faster and more stable to integrate them all separately than together
         # combustor species are >= 1e-8, so default tolerances reproduce the
@@ -488,6 +498,9 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
             print(f"Reactor case {p} failed...")
             # turn off preconditioning in unsuccessful cases
             try:
+                # start over with a new reactor: one cannot join a second network,
+                # and the failure may have left this one on the unburned branch
+                reactors[p], _ = pz_reactor(p)
                 # last resort: no preconditioner, tight tolerances. max_time_step
                 # is 1e-2 rather than 1e-4 -- the tiny step made this fallback
                 # grind for hours before failing anyway on stiff cases
@@ -496,6 +509,7 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
                 net.advance(100 * tres_pz[p])
                 integration_success[p] = True
             except Exception as e:
+                print(e)
                 # A reactor that cannot hold a steady solution sits on the lean
                 # extinction boundary (the failures show T diverging with the
                 # step at hmin). Extinction is physical -- the same thing the
@@ -509,6 +523,12 @@ def multizone_combustor(fuel, thrust_level, equiv_pz, X_fuel, X_air, **kwargs):
                 reactors[p].phase.TPY = T_i, P_i, fuel.Y
                 reactors[p].syncState()
                 extinguished.append(int(p))
+    # a reactor can also integrate without an error and still end up unburned
+    for p, r in enumerate(reactors):
+        if p not in extinguished and r.T < T_i + 200:
+            print(f"Reactor {p} (phi={phis[p]:.3f}) ended unburned at {r.T:.0f} K.")
+            extinguished.append(p)
+    extinguished.sort()
     thermo_states["tres"] = [float(t) for t in tres_pz]
     thermo_states["extinguished_reactors"] = extinguished
     thermo_states["extinguished_mass_fraction"] = float(

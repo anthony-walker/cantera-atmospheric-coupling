@@ -13,6 +13,9 @@ Run `start.sh` again after an interruption or a `git pull` to resume. Results en
 in `results-atmos.zip`; `bash aws/collect.sh` makes a partial one at any time.
 Copy it off, then terminate the instance.
 
+After a change to the combustor, `git pull`, run `bash aws/start.sh reset` once, then start
+again: it clears everything except the six landing-takeoff cases above idle.
+
 Runs all 67 cases, one per core. `AC_WORKERS` overrides how many run at once.
 
 ## AMI

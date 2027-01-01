@@ -2,12 +2,16 @@
 
 Reuses the case definitions in study/run_condensables_campaign.py and
 study/run_referee_sens.py, plus the ice-saturated humidity case that was added
-to the paper by hand. Longest cases start first; restart cases wait for the
+to the paper by hand. Cruise cases start first; restart cases wait for the
 cruise case they restart from. A case counts as done only when the simulation
 exited cleanly, all three output files exist, and the plume reached its full
 three days, so an interrupted case is always redone.
 
-    python aws/run.py plan | smoke | run | status
+    python aws/run.py plan | smoke | run | status | reset
+
+reset clears the finished cases so they run again after a change to the
+combustor. It keeps the landing-takeoff cases above idle: their organics are
+solver noise and the paper gives only an upper bound for them.
 
 Settings: AC_WORKERS (default: one per core, limited to 2.5 GiB each).
 """
@@ -49,10 +53,11 @@ def build():
     tier1, tier2 = rc.build_cases()
     tier1.append(rc.case("tier1", "0.10", "s600-h2o0.0001",
                          ["--sulfur", "600", "--h2o", "0.0001"]))
-    cases = [conv("lto", c) for c in rc.build_lto_cases()]
+    # a few cruise cases run for most of a day, so they start first
+    cases = [conv("tier1", c) for c in tier1]
+    cases += [conv("lto", c) for c in rc.build_lto_cases()]
     for out, args, st in rs.PHASE2:
         cases.append(Case("lto-surro", f"{out}-{st}", ["--outdir", out] + args, out, st, None))
-    cases += [conv("tier1", c) for c in tier1]
     cases += [conv("tier2", c) for c in tier2]
     for out, args, st in rs.PHASE1:
         cases.append(Case("sens-exit", f"{out.replace('/', '-')}-{st}",
@@ -93,6 +98,28 @@ def run_case(c):
     if why is None:
         open(marker(c), "w").write(f"{(time.time() - t0) / 60:.1f} min\n")
     return why, (time.time() - t0) / 60
+
+
+def reset(cases):
+    """Remove results and done markers, except for the cases above idle."""
+    keep = [c for c in cases if c.group == "lto" and "idle" not in c.stem]
+    redo = [c for c in cases if c not in keep]
+    for c in redo:
+        d = os.path.join(STUDY, c.outdir)
+        for name in (f"thermo-states-{c.stem}.yaml", f"short-term-states-{c.stem}.hdf5",
+                     f"long-term-states-{c.stem}.hdf5"):
+            if os.path.exists(os.path.join(d, name)):
+                os.remove(os.path.join(d, name))
+        if os.path.exists(marker(c)):
+            os.remove(marker(c))
+    for name in ("verify_combustor", "verify_box_model", "verify_atmosphere"):
+        if os.path.exists(os.path.join(LOGS, name + ".done")):
+            os.remove(os.path.join(LOGS, name + ".done"))
+    kept = [c.label for c in keep if os.path.exists(marker(c))]
+    with open(os.path.join(LOGS, "reset.txt"), "a") as f:
+        f.write(f"{time.strftime('%F %T')} reset; kept from an earlier commit: {', '.join(kept)}\n")
+    print(f"{len(redo)} cases and the validation will run again; kept {len(kept)}: {', '.join(kept)}")
+    return 0
 
 
 def workers():
@@ -159,7 +186,7 @@ def execute(cases, n):
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    if cmd not in ("plan", "smoke", "run", "status"):
+    if cmd not in ("plan", "smoke", "run", "status", "reset"):
         print(__doc__)
         return 2
     os.makedirs(LOGS, exist_ok=True)
@@ -174,6 +201,8 @@ def main():
             sub = [c for c in cases if c.group == g]
             print(f"{g:10} {sum(os.path.exists(marker(c)) for c in sub)}/{len(sub)} done")
         return 0
+    if cmd == "reset":
+        return reset(cases)
     if cmd == "smoke":
         # one cruise case and one restart from it: fuel, plume, files, dependency
         first = next(c for c in cases if c.label == "tier1-s600-fp0.10")
