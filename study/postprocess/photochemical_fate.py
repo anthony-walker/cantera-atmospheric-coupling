@@ -27,6 +27,10 @@ def sample_at_local(path, start_hour, local_hour):
         window = numpy.where(t > t.max() - 26 * 3600)[0]
         j = window[numpy.argmin(numpy.abs(local[window] - local_hour))]
         vals = {s: float(numpy.array(hf[f"Y_{s}"])[j]) for s in SPECIES if f"Y_{s}" in hf}
+    # NA is HNO3 that the MCM has condensed at a fixed rate, so NA alone mostly
+    # measures plume age; the sum does not depend on that split
+    if "NA" in vals and "HNO3" in vals:
+        vals["NA+HNO3"] = vals["NA"] + vals["HNO3"]
     return vals, local[j], t[j] / 86400
 
 
@@ -48,7 +52,7 @@ def main():
         rows[variant] = sample_at_local(f, START_HOUR.get(variant, 0.0), opts.local_hour)
     if not rows:
         print("no matching cases"); return
-    present = [s for s in SPECIES if s in next(iter(rows.values()))[0]]
+    present = [s for s in SPECIES + ("NA+HNO3",) if s in next(iter(rows.values()))[0]]
     print(f"case {opts.case}, sampled at local {opts.local_hour:.0f}:00 on the final day")
     print(f"{'variant':<12}" + "".join(f"{s:>12}" for s in present) + f"{'local':>8}{'age/d':>7}")
     print("-" * (12 + 12 * len(present) + 15))

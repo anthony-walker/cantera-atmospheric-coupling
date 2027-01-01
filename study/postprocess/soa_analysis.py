@@ -89,13 +89,17 @@ def main():
         with h5py.File(ltf) as hf:
             t = numpy.array(hf["time"])
             a, b = totals(hf, cls, 0), totals(hf, cls, len(t) - 1)
+            # entrained air dilutes the plume, so an emission index needs the
+            # aged plume's own mass per kg of fuel, not the exhaust's
+            growth = float(hf["mass"][-1]) / float(hf["mass"][0])
         soa0 = a["ELVOC_LVOC"] + a["SVOC"]
         soa1 = b["ELVOC_LVOC"] + b["SVOC"]
         rows.append({"case": base, "thrust": thrust, "farnesane": fp,
                      "hours": t[-1] / 3600,
                      "SOA_start": soa0, "SOA_end": soa1,
                      "SOA_growth": soa1 / soa0 if soa0 else float("nan"),
-                     "EI_SOA_end": soa1 * mo / mf * 1000,
+                     "EI_SOA_end": soa1 * growth * mo / mf * 1000,
+                     "plume_mass_growth": growth,
                      "ELVOC_end": b["ELVOC_LVOC"],
                      "VOC_start": a["VOC"], "VOC_end": b["VOC"]})
     order = {"idle": 0, "approach": 1, "climb": 2, "takeoff": 3}

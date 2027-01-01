@@ -117,7 +117,9 @@ def analyse(case_dir, gas):
             row["peak_RHi_pct"] = float(numpy.max(rhi))
             # near-field (vPM-relevant) condensables, end of the entrainment phase
             row["organic_cond_nf"] = organic_condensable(cond_names, hf, -1)
-            row["EI_organic_cond_nf"] = row["organic_cond_nf"] * mout / mf * 1000
+            # the plume has entrained air by this point, so scale by its mass growth
+            growth = float(hf["mass"][-1]) / float(hf["mass"][0])
+            row["EI_organic_cond_nf"] = row["organic_cond_nf"] * growth * mout / mf * 1000
         G, T_LM = schmidt_appleman(row["EI_H2O"] / 1000.0, p_amb, 0.35)
         row["SA_threshold_K"] = T_LM
         row["contrail_possible"] = bool(T_amb < T_LM) if T_LM == T_LM else False

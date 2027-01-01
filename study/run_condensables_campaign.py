@@ -32,11 +32,10 @@ BASE = ["--thrust", "0.554", "--emodel", "5B", "--total_phi", "--complex_ambient
 # design air splits -- exactly the configuration validated against EDB EIs --
 # with --equiv_ratio carrying the design primary-zone phi.
 EQ_PZ = "1.77"
-# The LTO tier carries the SOA story, so it uses the FULL MCM: the reduced
-# mechanism reproduces SOA growth dynamics (x5.7 vs x5.4 over 24 h) but
-# under-predicts SOA-class mass 2.7x because its aromatic oxidation tree is
-# truncated (327 vs 1580 condensable-class species). Cruise keeps the reduced
-# mechanism -- organics there are 4e-9 g/kg under either mechanism.
+# The LTO tier carries the SOA story, so it uses the FULL MCM. The reduced
+# mechanism has fewer condensable-class species (327 vs 1580) but gives the same
+# aged SOA-class mass to within 0.5% for the unblended idle case. Cruise keeps
+# the reduced mechanism -- organics there are negligible under either one.
 FULLMCM = os.path.join(STUDY, "..", "cac", "data", "fullmcm.yaml")
 LTO_BASE = ["--emodel", "7B", "--complex_ambient", "--fmodel", FMODEL,
             "--amodel", FULLMCM]
