@@ -25,7 +25,7 @@ import h5py
 import numpy
 import yaml
 
-from vbs_binning import log10_cstar
+from vbs_binning import NOT_CONDENSABLE, log10_cstar
 
 BOUNDS = (("ELVOC_LVOC", -1e9, -0.5), ("SVOC", -0.5, 2.5),
           ("IVOC", 2.5, 6.5), ("VOC", 6.5, 1e9))
@@ -36,7 +36,7 @@ def volatility_classes(gas):
     for s in gas.species():
         c = s.composition
         lc = log10_cstar(c.get("C", 0), c.get("O", 0), c.get("N", 0))
-        if lc is not None:
+        if lc is not None and s.name not in NOT_CONDENSABLE:
             out[s.name] = lc
     return out
 

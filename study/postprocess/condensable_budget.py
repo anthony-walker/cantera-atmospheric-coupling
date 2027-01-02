@@ -27,7 +27,7 @@ import yaml
 
 from contrail_diagnostics import schmidt_appleman, p_sat_ice
 from cac.constants import NO_AS_NO2
-from vbs_binning import log10_cstar
+from vbs_binning import NOT_CONDENSABLE, log10_cstar
 
 M_H2O, M_S, M_SO2, M_SO3, M_HSO3 = 18.015, 32.06, 64.07, 80.06, 81.07
 SULFATE = {"SO2": M_SO2, "SO3": M_SO3, "HSO3": M_HSO3}
@@ -52,7 +52,8 @@ def condensable_species(gas, edges_hi=2.5):
     for sp in gas.species():
         c = sp.composition
         lc = log10_cstar(c.get("C", 0), c.get("O", 0), c.get("N", 0))
-        if lc is not None and lc <= edges_hi:
+        if (lc is not None and lc <= edges_hi
+                and sp.name not in NOT_CONDENSABLE):
             out.append(sp.name)
     return out
 

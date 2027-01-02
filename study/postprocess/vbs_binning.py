@@ -25,6 +25,10 @@ import yaml
 # Li et al. (2016) parameterization constants
 N0C, B_C, B_O, B_CO, B_N = 22.66, 0.4481, 1.656, -0.7790, 1.187
 
+# Gases that the composition-only fit places just inside the semi-volatile range
+# (log10 C* of 2.0 and 2.4) but that do not condense; PAN also decomposes.
+NOT_CONDENSABLE = frozenset({"PAN", "MVKNO3"})
+
 
 def log10_cstar(nC, nO, nN):
     if nC < 1:
@@ -56,7 +60,7 @@ def main():
     for sp in gas.species():
         c = sp.composition
         lc = log10_cstar(c.get("C", 0), c.get("O", 0), c.get("N", 0))
-        if lc is None:
+        if lc is None or sp.name in NOT_CONDENSABLE:
             continue
         species_bin[sp.name] = int(numpy.searchsorted(edges, lc, side="right"))
     suffix = f"-{opts.name}" if opts.name else ""
